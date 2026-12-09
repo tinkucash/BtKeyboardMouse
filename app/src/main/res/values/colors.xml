@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand">#1565C0</color>
+    <color name="brand_on">#FFFFFF</color>
+    <color name="status_grey">#616161</color>
+    <color name="status_orange">#EF6C00</color>
+    <color name="status_green">#2E7D32</color>
+    <color name="status_red">#C62828</color>
+    <color name="mod_off">#78909C</color>
+    <color name="mod_once">#1E88E5</color>
+    <color name="mod_lock">#6A1B9A</color>
+</resources>

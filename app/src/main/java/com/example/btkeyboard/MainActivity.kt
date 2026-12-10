@@ -13,14 +13,15 @@ import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
+import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import com.google.android.material.button.MaterialButton
 import com.google.android.material.tabs.TabLayout
 
 @SuppressLint("MissingPermission")
@@ -37,20 +38,22 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
 
     private var statusBanner: TextView? = null
     private var panelDevices: ViewGroup? = null
+    private var panelKeyboard: View? = null
+    private var panelTouchpad: View? = null
     private var devicesContainer: LinearLayout? = null
     private var etHumanText: EditText? = null
     private var tvTypingStatus: TextView? = null
-    private var btnStartHumanType: MaterialButton? = null
-    private var btnPauseTyping: MaterialButton? = null
-    private var btnStopTyping: MaterialButton? = null
+    private var btnStartHumanType: View? = null
+    private var btnPauseTyping: View? = null
+    private var btnStopTyping: View? = null
 
-    private var btnToggleTypos: MaterialButton? = null
-    private var btnToggleWords: MaterialButton? = null
-    private var btnTogglePauses: MaterialButton? = null
-    private var btnToggleFlow: MaterialButton? = null
-    private var btnSpeedSetting: MaterialButton? = null
-    private var btnTypoRateSetting: MaterialButton? = null
-    private var btnWordRateSetting: MaterialButton? = null
+    private var btnToggleTypos: Button? = null
+    private var btnToggleWords: Button? = null
+    private var btnTogglePauses: Button? = null
+    private var btnToggleFlow: Button? = null
+    private var btnSpeedSetting: Button? = null
+    private var btnTypoRateSetting: Button? = null
+    private var btnWordRateSetting: Button? = null
 
     private var lastStatus: HidController.Status = HidController.Status.REGISTERING
     private var lastStatusMessage: String = "Registering HID..."
@@ -106,7 +109,11 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
         loadSavedSettings()
 
         btAdapter = getSystemService(BluetoothManager::class.java)?.adapter
-        statusBanner = findViewById(resources.getIdentifier("statusBanner", "id", packageName))
+        statusBanner = findViewById(R.id.statusBanner)
+        panelDevices = findViewById(R.id.panelDevices)
+        panelKeyboard = findViewById(R.id.panelKeyboard)
+        panelTouchpad = findViewById(R.id.panelTouchpad)
+
         statusBanner?.setOnClickListener {
             if (btAdapter?.isEnabled != true) {
                 enableBtLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
@@ -179,10 +186,7 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
     }
 
     private fun setupTabs() {
-        val tabs = findViewById<TabLayout?>(resources.getIdentifier("tabs", "id", packageName)) ?: return
-        panelDevices = findViewById(resources.getIdentifier("panelDevices", "id", packageName))
-        val panelKeyboard = findViewById<View?>(resources.getIdentifier("panelKeyboard", "id", packageName))
-        val panelTouchpad = findViewById<View?>(resources.getIdentifier("panelTouchpad", "id", packageName))
+        val tabs = findViewById<TabLayout>(R.id.tabs)
 
         if (tabs.tabCount == 0) {
             tabs.addTab(tabs.newTab().setText("Devices"))
@@ -215,10 +219,9 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
 
     private fun setupDevicesPanel() {
         val hostGroup = panelDevices ?: return
+        if (devicesContainer != null) return
         val listLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            val pad = (12 * resources.displayMetrics.density).toInt()
-            setPadding(pad, pad, pad, pad)
         }
         hostGroup.addView(
             listLayout,
@@ -238,15 +241,6 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
             emptyList()
         }
 
-        val infoText = TextView(this).apply {
-            text = if (paired.isEmpty()) {
-                "No paired Bluetooth devices found. Pair your PC in Bluetooth settings first."
-            } else {
-                "Tap a paired device to connect/disconnect HID:"
-            }
-        }
-        container.addView(infoText)
-
         for (device in paired) {
             val state = hid.stateOf(device)
             val stateLabel = when (state) {
@@ -255,7 +249,7 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
                 BluetoothProfile.STATE_DISCONNECTING -> "Disconnecting..."
                 else -> "Disconnected (Tap to connect)"
             }
-            val btn = MaterialButton(this).apply {
+            val btn = Button(this).apply {
                 text = "${device.displayName()} — $stateLabel"
                 setOnClickListener {
                     if (state == BluetoothProfile.STATE_CONNECTED) {
@@ -271,13 +265,13 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    topMargin = (8 * resources.displayMetrics.density).toInt()
+                    topMargin = (6 * resources.displayMetrics.density).toInt()
                 }
             )
         }
     }
 
-    private fun updateToggleButtonUi(btn: MaterialButton?, label: String, enabled: Boolean) {
+    private fun updateToggleButtonUi(btn: Button?, label: String, enabled: Boolean) {
         btn ?: return
         btn.text = "$label: ${if (enabled) "ON" else "OFF"}"
         btn.alpha = if (enabled) 1.0f else 0.55f
@@ -294,13 +288,21 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
         btnWordRateSetting?.text = "Word Rate: ${wordRateOptions[wordRateIndex]}%"
     }
 
+    private fun resolveKeyboardLinearLayout(): LinearLayout? {
+        val kbView = panelKeyboard ?: return null
+        if (kbView is ScrollView) {
+            return kbView.getChildAt(0) as? LinearLayout
+        }
+        return kbView as? LinearLayout
+    }
+
     private fun setupBehaviorToggleButtons() {
-        val targetContainer = findViewById<ViewGroup?>(resources.getIdentifier("panelKeyboard", "id", packageName))
-            ?: (btnStartHumanType?.parent as? ViewGroup)
-            ?: return
+        val targetLinear = resolveKeyboardLinearLayout() ?: return
+        if (targetLinear.findViewWithTag<View>("human_controls_wrapper") != null) return
 
         val pad = (6 * resources.displayMetrics.density).toInt()
         val wrapper = LinearLayout(this).apply {
+            tag = "human_controls_wrapper"
             orientation = LinearLayout.VERTICAL
             setPadding(0, pad, 0, pad)
         }
@@ -330,7 +332,7 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
             LinearLayout.LayoutParams.WRAP_CONTENT
         )
 
-        btnToggleTypos = MaterialButton(this).apply {
+        btnToggleTypos = Button(this).apply {
             setOnClickListener {
                 charTyposEnabled = !charTyposEnabled
                 saveSettings()
@@ -339,7 +341,7 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
             }
         }
 
-        btnToggleWords = MaterialButton(this).apply {
+        btnToggleWords = Button(this).apply {
             setOnClickListener {
                 wordTyposEnabled = !wordTyposEnabled
                 saveSettings()
@@ -348,7 +350,7 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
             }
         }
 
-        btnTogglePauses = MaterialButton(this).apply {
+        btnTogglePauses = Button(this).apply {
             setOnClickListener {
                 humanPausesEnabled = !humanPausesEnabled
                 saveSettings()
@@ -357,7 +359,7 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
             }
         }
 
-        btnToggleFlow = MaterialButton(this).apply {
+        btnToggleFlow = Button(this).apply {
             setOnClickListener {
                 realismFlowEnabled = !realismFlowEnabled
                 saveSettings()
@@ -366,7 +368,7 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
             }
         }
 
-        btnSpeedSetting = MaterialButton(this).apply {
+        btnSpeedSetting = Button(this).apply {
             setOnClickListener {
                 speedIndex = (speedIndex + 1) % speedOptions.size
                 saveSettings()
@@ -375,7 +377,7 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
             }
         }
 
-        btnTypoRateSetting = MaterialButton(this).apply {
+        btnTypoRateSetting = Button(this).apply {
             setOnClickListener {
                 typoRateIndex = (typoRateIndex + 1) % typoRateOptions.size
                 saveSettings()
@@ -384,7 +386,7 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
             }
         }
 
-        btnWordRateSetting = MaterialButton(this).apply {
+        btnWordRateSetting = Button(this).apply {
             setOnClickListener {
                 wordRateIndex = (wordRateIndex + 1) % wordRateOptions.size
                 saveSettings()
@@ -408,18 +410,18 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
 
         refreshControlButtonsUi()
 
-        targetContainer.addView(
+        targetLinear.addView(
             wrapper,
-            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         )
     }
 
     private fun setupHumanTyping() {
-        etHumanText = findViewById(resources.getIdentifier("etHumanText", "id", packageName))
-        tvTypingStatus = findViewById(resources.getIdentifier("tvTypingStatus", "id", packageName))
-        btnStartHumanType = findViewById(resources.getIdentifier("btnStartHumanType", "id", packageName))
-        btnPauseTyping = findViewById(resources.getIdentifier("btnPauseTyping", "id", packageName))
-        btnStopTyping = findViewById(resources.getIdentifier("btnStopTyping", "id", packageName))
+        etHumanText = findViewById(R.id.etHumanText)
+        tvTypingStatus = findViewById(R.id.tvTypingStatus)
+        btnStartHumanType = findViewById(R.id.btnStartHumanType)
+        btnPauseTyping = findViewById(R.id.btnPauseTyping)
+        btnStopTyping = findViewById(R.id.btnStopTyping)
 
         setupBehaviorToggleButtons()
 

@@ -13,6 +13,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Fix line endings
+        run: |
+          find . -type f \( -name "*.kt" -o -name "*.java" -o -name "*.xml" -o -name "*.gradle" -o -name "*.kts" -o -name "*.properties" \) -exec perl -pi -e 's/\r\n?/\n/g' {} +
+
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:

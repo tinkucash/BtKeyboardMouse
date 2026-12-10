@@ -85,7 +85,11 @@ class HidController(context: Context, private val listener: Listener) {
     // ------------------------------------------------------------------ lifecycle
 
     fun start() {
-        if (hid != null && registered) { publish(); return }
+        if (hid != null && registered) {
+            syncConnected()
+            publish()
+            return
+        }
         if (proxyRequested) return
 
         val bt = appContext.getSystemService(BluetoothManager::class.java)?.adapter
@@ -151,8 +155,12 @@ class HidController(context: Context, private val listener: Listener) {
         if (h == null || !registered) { fail(MSG_REGISTER_FAILED); return }
         try {
             host?.let { if (it.address != device.address) h.disconnect(it) }
+            states[device.address] = BluetoothProfile.STATE_CONNECTING
+            publish()
             if (!h.connect(device)) {
+                states[device.address] = BluetoothProfile.STATE_DISCONNECTED
                 emit(Status.ERROR, "Connect request was rejected. Make sure Bluetooth is on at the PC and the devices are paired. Tap to retry.")
+                listener.onDevicesChanged()
             }
         } catch (e: SecurityException) {
             fail("Bluetooth permission denied. Tap to grant it.")
@@ -216,14 +224,24 @@ class HidController(context: Context, private val listener: Listener) {
     }
 
     private fun syncConnected() {
-        states.clear()
-        val list = try { hid?.connectedDevices } catch (e: Exception) { null }
-        list?.forEach { states[it.address] = BluetoothProfile.STATE_CONNECTED }
-        host = list?.firstOrNull()
+        val currentConnected = try { hid?.connectedDevices.orEmpty() } catch (_: Exception) { emptyList() }
+        states.entries.removeAll { (_, st) -> st == BluetoothProfile.STATE_CONNECTED }
+        for (dev in currentConnected) {
+            states[dev.address] = BluetoothProfile.STATE_CONNECTED
+        }
+        host = when {
+            host != null && currentConnected.any { it.address == host?.address } -> host
+            currentConnected.isNotEmpty() -> currentConnected.first()
+            else -> null
+        }
     }
 
     private fun publish() {
-        val connected = host
+        val connected = host ?: try { hid?.connectedDevices?.firstOrNull() } catch (_: Exception) { null }
+        if (connected != null && host == null) {
+            host = connected
+            states[connected.address] = BluetoothProfile.STATE_CONNECTED
+        }
         val s = states.values
         when {
             connected != null -> emit(Status.CONNECTED, "Connected to ${connected.displayName()}")
@@ -264,8 +282,11 @@ class HidController(context: Context, private val listener: Listener) {
             when (state) {
                 BluetoothProfile.STATE_CONNECTED -> host = d
                 BluetoothProfile.STATE_DISCONNECTED -> {
-                    if (host?.address == d.address) host = null
-                    resetOutput()
+                    if (host?.address == d.address) {
+                        host = null
+                        resetOutput()
+                    }
+                    syncConnected()
                 }
             }
             publish()
@@ -288,7 +309,6 @@ class HidController(context: Context, private val listener: Listener) {
         }
 
         override fun onSetReport(device: BluetoothDevice?, type: Byte, id: Byte, data: ByteArray?) {
-            // Host sends keyboard LED state (Caps/Num/Scroll lock) as an output report. Nothing to do.
             Log.d(TAG, "onSetReport id=$id len=${data?.size}")
         }
 
@@ -303,15 +323,17 @@ class HidController(context: Context, private val listener: Listener) {
         override fun onVirtualCableUnplug(device: BluetoothDevice?) {
             val d = device ?: return
             states[d.address] = BluetoothProfile.STATE_DISCONNECTED
-            if (host?.address == d.address) host = null
-            resetOutput()
+            if (host?.address == d.address) {
+                host = null
+                resetOutput()
+            }
+            syncConnected()
             publish()
         }
     }
 
     // ------------------------------------------------------------------ keyboard
 
-    /** Press + release one key with the given modifier bitmask. */
     fun pressKey(modifiers: Int, usage: Int) {
         sendHandler.post {
             val d = host ?: return@post
@@ -320,7 +342,6 @@ class HidController(context: Context, private val listener: Listener) {
         }
     }
 
-    /** Types text (US layout). Characters without a key are skipped. */
     fun typeText(text: CharSequence, extraModifiers: Int) {
         val s = text.toString()
         sendHandler.post {
@@ -333,7 +354,6 @@ class HidController(context: Context, private val listener: Listener) {
         }
     }
 
-    /** Press and release a modifier alone (e.g. Win key -> Start menu). */
     fun tapModifier(mask: Int) {
         sendHandler.post {
             val d = host ?: return@post
@@ -362,7 +382,6 @@ class HidController(context: Context, private val listener: Listener) {
         queueFlush()
     }
 
-    /** Positive = scroll up (away from user), negative = scroll down. */
     fun mouseScroll(ticks: Int) {
         if (ticks == 0) return
         pendWheel.addAndGet(ticks)
@@ -461,17 +480,21 @@ class HidController(context: Context, private val listener: Listener) {
     }
 
     /**
-     * Types text with realistic human behavior: variable speed, pace drift,
-     * thinking pauses after sentences/newlines, occasional double-letter slip,
-     * single-key typo + backspace, and whole-word typo + erase + retype.
+     * 12-20 WPM human-like typing with toggleable character typos, word typos,
+     * human pauses, and real-human realism (delayed typo catch, shift hesitation,
+     * word-start hesitation, fatigue drift, and sentence thinking pauses).
      */
     fun startHumanTyping(
         text: String,
         extraModifiers: Int = 0,
-        minDelayMs: Long = 55L,
-        maxDelayMs: Long = 155L,
+        minDelayMs: Long = 500L,
+        maxDelayMs: Long = 1100L,
         typoChancePercent: Int = 3,
-        wordTypoChancePercent: Int = 7
+        wordTypoChancePercent: Int = 7,
+        enableCharTypos: Boolean = true,
+        enableWordTypos: Boolean = true,
+        enableHumanPauses: Boolean = true,
+        enableRealismFlow: Boolean = true
     ) {
         if (text.isEmpty()) return
         stopTyping()
@@ -499,17 +522,27 @@ class HidController(context: Context, private val listener: Listener) {
 
         var paceFactor = 1.0
         var charsSincePaceShift = 0
+        var fatigueFactor = 1.0
 
         fun updatePace() {
             charsSincePaceShift++
+            if (enableRealismFlow) {
+                fatigueFactor = (1.0 + (charsSincePaceShift.coerceAtMost(250) * 0.0005)).coerceAtMost(1.12)
+            } else {
+                fatigueFactor = 1.0
+            }
             if (charsSincePaceShift >= 18 + rng.nextInt(15)) {
                 charsSincePaceShift = 0
-                paceFactor = 0.85 + (rng.nextDouble() * 0.35) // 0.85x to 1.20x
+                paceFactor = if (enableHumanPauses) {
+                    0.85 + (rng.nextDouble() * 0.35)
+                } else {
+                    0.95 + (rng.nextDouble() * 0.10)
+                }
             }
         }
 
         fun scaledDelay(baseMs: Long): Long =
-            (baseMs * paceFactor).toLong().coerceAtLeast(18L)
+            (baseMs * paceFactor * fatigueFactor).toLong().coerceAtLeast(120L)
 
         fun sleepInterruptible(durationMs: Long) {
             var remaining = durationMs
@@ -526,6 +559,9 @@ class HidController(context: Context, private val listener: Listener) {
 
         fun sendCharNow(d: BluetoothDevice, ch: Char) {
             val key = AsciiToHid.lookup(ch) ?: return
+            if (enableRealismFlow && (ch.isUpperCase() || key.modifier != 0)) {
+                sleepInterruptible((45 + rng.nextInt(85)).toLong())
+            }
             sendKeyboard(d, extraModifiers or key.modifier, key.usage)
             sendKeyboard(d, 0, 0)
         }
@@ -535,7 +571,7 @@ class HidController(context: Context, private val listener: Listener) {
                 if (typingStopRequested) return
                 sendKeyboard(d, 0, HidKeys.BACKSPACE)
                 sendKeyboard(d, 0, 0)
-                sleepInterruptible(scaledDelay((50 + rng.nextInt(60)).toLong()))
+                sleepInterruptible(scaledDelay((180 + rng.nextInt(160)).toLong()))
             }
         }
 
@@ -558,7 +594,6 @@ class HidController(context: Context, private val listener: Listener) {
             return word + "x"
         }
 
-        // Tokenize into words and non-word segments (spaces, newlines, punctuation)
         val tokens = mutableListOf<Pair<String, Boolean>>()
         val sb = StringBuilder()
         var currentIsWord: Boolean? = null
@@ -612,6 +647,10 @@ class HidController(context: Context, private val listener: Listener) {
                     }
 
                     val isPureWord = isWord && segment.all { it.isLetter() }
+                    if (enableRealismFlow && isPureWord && rng.nextInt(100) < 25) {
+                        sleepInterruptible((60 + rng.nextInt(120)).toLong())
+                    }
+
                     val wordLengthFactor = when {
                         !isPureWord -> 1.0
                         segment.length <= 3 -> 0.88
@@ -619,7 +658,8 @@ class HidController(context: Context, private val listener: Listener) {
                         else -> 1.0
                     }
 
-                    val doWrongWord = isPureWord &&
+                    val doWrongWord = enableWordTypos &&
+                        isPureWord &&
                         segment.length >= 2 &&
                         rng.nextInt(100) < wordTypoChancePercent
 
@@ -628,18 +668,18 @@ class HidController(context: Context, private val listener: Listener) {
                         for (wCh in wrongWord) {
                             if (typingStopRequested) break
                             sendCharNow(d, wCh)
-                            sleepInterruptible(scaledDelay((50 + rng.nextInt(95)).toLong()))
+                            sleepInterruptible(scaledDelay((140 + rng.nextInt(180)).toLong()))
                         }
                         if (typingStopRequested) break
 
-                        // Pause as if spotting the mistake, erase wrong word, then retype
-                        sleepInterruptible((250 + rng.nextInt(340)).toLong())
+                        sleepInterruptible((280 + rng.nextInt(360)).toLong())
                         eraseChars(d, wrongWord.length)
                         if (typingStopRequested) break
-                        sleepInterruptible((110 + rng.nextInt(150)).toLong())
+                        sleepInterruptible((140 + rng.nextInt(180)).toLong())
                     }
 
-                    for (ch in segment) {
+                    var idxInSegment = 0
+                    while (idxInSegment < segment.length) {
                         while (typingPaused && !typingStopRequested) {
                             mainHandler.post {
                                 typingProgressListener?.onTypingProgress(sent, total, isRunning = true, isPaused = true)
@@ -658,44 +698,79 @@ class HidController(context: Context, private val listener: Listener) {
                             break
                         }
 
+                        val ch = segment[idxInSegment]
                         val key = AsciiToHid.lookup(ch)
                         if (key != null) {
-                            if (!doWrongWord && ch.isLetter() && !ch.isUpperCase()) {
+                            var handledDelayedTypo = false
+                            if (enableCharTypos && !doWrongWord && ch.isLetter() && !ch.isUpperCase()) {
                                 val roll = rng.nextInt(100)
                                 val lower = ch.lowercaseChar()
                                 val wrongChar = charTypoMap[lower]
 
                                 if (wrongChar != null && roll < typoChancePercent) {
-                                    // Single-key typo + backspace
                                     val wrongKey = AsciiToHid.lookup(wrongChar)
                                     if (wrongKey != null) {
+                                        val trailingCount = if (enableRealismFlow && rng.nextInt(100) < 35) {
+                                            minOf(2, segment.length - 1 - idxInSegment)
+                                        } else {
+                                            0
+                                        }
                                         sendKeyboard(currentHost, extraModifiers or wrongKey.modifier, wrongKey.usage)
                                         sendKeyboard(currentHost, 0, 0)
-                                        sleepInterruptible(scaledDelay((130 + rng.nextInt(140)).toLong()))
+                                        sleepInterruptible(scaledDelay((150 + rng.nextInt(160)).toLong()))
+
+                                        val extrasSent = mutableListOf<Char>()
+                                        for (t in 1..trailingCount) {
+                                            if (typingStopRequested) break
+                                            val extraCh = segment[idxInSegment + t]
+                                            val extraKey = AsciiToHid.lookup(extraCh)
+                                            if (extraKey != null) {
+                                                sendCharNow(currentHost, extraCh)
+                                                extrasSent.add(extraCh)
+                                                sleepInterruptible(scaledDelay((130 + rng.nextInt(140)).toLong()))
+                                            }
+                                        }
                                         if (typingStopRequested) break
-                                        sendKeyboard(currentHost, 0, HidKeys.BACKSPACE)
-                                        sendKeyboard(currentHost, 0, 0)
-                                        sleepInterruptible(scaledDelay((65 + rng.nextInt(85)).toLong()))
+
+                                        sleepInterruptible((180 + rng.nextInt(260)).toLong())
+                                        eraseChars(currentHost, 1 + extrasSent.size)
+                                        if (typingStopRequested) break
+                                        sleepInterruptible(scaledDelay((90 + rng.nextInt(110)).toLong()))
+
+                                        sendCharNow(currentHost, ch)
+                                        for (extraCh in extrasSent) {
+                                            if (typingStopRequested) break
+                                            sendCharNow(currentHost, extraCh)
+                                            sleepInterruptible(scaledDelay((120 + rng.nextInt(130)).toLong()))
+                                        }
+                                        sent += 1 + extrasSent.size
+                                        idxInSegment += 1 + extrasSent.size
+                                        handledDelayedTypo = true
+                                        updatePace()
                                     }
                                 } else if (roll < typoChancePercent + 2) {
-                                    // Extra accidental key slip + backspace
                                     sendKeyboard(currentHost, extraModifiers or key.modifier, key.usage)
                                     sendKeyboard(currentHost, 0, 0)
-                                    sleepInterruptible(scaledDelay((110 + rng.nextInt(120)).toLong()))
+                                    sleepInterruptible(scaledDelay((130 + rng.nextInt(140)).toLong()))
                                     if (typingStopRequested) break
                                     sendKeyboard(currentHost, 0, HidKeys.BACKSPACE)
                                     sendKeyboard(currentHost, 0, 0)
-                                    sleepInterruptible(scaledDelay((60 + rng.nextInt(70)).toLong()))
+                                    sleepInterruptible(scaledDelay((90 + rng.nextInt(100)).toLong()))
                                 }
                             }
                             if (typingStopRequested) break
 
-                            sendKeyboard(currentHost, extraModifiers or key.modifier, key.usage)
-                            sendKeyboard(currentHost, 0, 0)
-                            updatePace()
+                            if (!handledDelayedTypo) {
+                                sendCharNow(currentHost, ch)
+                                updatePace()
+                                sent++
+                                idxInSegment++
+                            }
+                        } else {
+                            sent++
+                            idxInSegment++
                         }
 
-                        sent++
                         val currentSent = sent
                         mainHandler.post {
                             typingProgressListener?.onTypingProgress(
@@ -713,20 +788,44 @@ class HidController(context: Context, private val listener: Listener) {
                         }
 
                         val wordAdjustedDelay = (baseDelay * wordLengthFactor).toLong()
-
-                        val extraPause = when (ch) {
-                            '\n' -> (280 + rng.nextInt(420)).toLong()
-                            '.', '!', '?' -> {
-                                val basePause = (180 + rng.nextInt(240)).toLong()
-                                if (rng.nextInt(100) < 35) basePause + (250 + rng.nextInt(400)).toLong()
-                                else basePause
-                            }
-                            ',', ';', ':' -> (100 + rng.nextInt(140)).toLong()
-                            ' ' -> rng.nextInt(80).toLong()
-                            else -> 0L
+                        val effectiveDelay = if (enableHumanPauses) {
+                            scaledDelay(wordAdjustedDelay)
+                        } else {
+                            wordAdjustedDelay.coerceAtLeast(120L)
                         }
 
-                        sleepInterruptible(scaledDelay(wordAdjustedDelay) + extraPause)
+                        val extraPause = if (enableHumanPauses) {
+                            when (ch) {
+                                '\n' -> {
+                                    val baseLine = (320 + rng.nextInt(450)).toLong()
+                                    if (enableRealismFlow && rng.nextInt(100) < 25) {
+                                        baseLine + (800 + rng.nextInt(1500)).toLong()
+                                    } else {
+                                        baseLine
+                                    }
+                                }
+                                '.', '!', '?' -> {
+                                    val basePause = (220 + rng.nextInt(260)).toLong()
+                                    val mediumPause = if (rng.nextInt(100) < 35) {
+                                        basePause + (250 + rng.nextInt(450)).toLong()
+                                    } else {
+                                        basePause
+                                    }
+                                    if (enableRealismFlow && rng.nextInt(100) < 20) {
+                                        mediumPause + (700 + rng.nextInt(1400)).toLong()
+                                    } else {
+                                        mediumPause
+                                    }
+                                }
+                                ',', ';', ':' -> (120 + rng.nextInt(150)).toLong()
+                                ' ' -> (40 + rng.nextInt(90)).toLong()
+                                else -> 0L
+                            }
+                        } else {
+                            0L
+                        }
+
+                        sleepInterruptible(effectiveDelay + extraPause)
                     }
                 }
             } catch (_: InterruptedException) {

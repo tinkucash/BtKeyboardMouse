@@ -88,6 +88,8 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
             findViewById(R.id.panelTouchpad)
         )
 
+        keyInput = findViewById(R.id.keyInput)
+
         setupTabs()
         setupDevices()
         setupKeyboard()
@@ -201,12 +203,15 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
 
     private fun showPanel(index: Int) {
         panels.forEachIndexed { i, p -> p.visibility = if (i == index) View.VISIBLE else View.GONE }
+        if (!::keyInput.isInitialized) return
         val imm = getSystemService(InputMethodManager::class.java)
         if (index == 1) {
             keyInput.requestFocus()
             keyInput.post { imm?.showSoftInput(keyInput, InputMethodManager.SHOW_IMPLICIT) }
         } else {
-            imm?.hideSoftInputFromWindow(keyInput.windowToken, 0)
+            keyInput.windowToken?.let { token ->
+                imm?.hideSoftInputFromWindow(token, 0)
+            }
         }
     }
 

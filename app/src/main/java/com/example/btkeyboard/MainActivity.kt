@@ -28,6 +28,8 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.tabs.TabLayout
+import java.io.BufferedReader
+import java.io.InputStreamReader
 
 class MainActivity : AppCompatActivity(), HidController.Listener {
 
@@ -37,6 +39,16 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
     private lateinit var devicesAdapter: DeviceAdapter
     private lateinit var keyInput: KeyCaptureEditText
     private lateinit var panels: List<View>
+
+    private var tvSelectedFile: TextView? = null
+    private var tvTypingStatus: TextView? = null
+    private var btnPickFile: View? = null
+    private var btnStartHumanType: View? = null
+    private var btnPauseTyping: View? = null
+    private var btnStopTyping: View? = null
+
+    private var selectedFileText: String = ""
+    private var selectedFileName: String = ""
 
     private val mods = ModifierState()
     private val modButtons = LinkedHashMap<Int, MaterialButton>()
@@ -57,6 +69,26 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
         }
     private val discoverableLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { }
+
+    private val filePickerLauncher =
+        registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+            if (uri == null) return@registerForActivityResult
+            try {
+                val content = contentResolver.openInputStream(uri)?.use { input ->
+                    BufferedReader(InputStreamReader(input)).readText()
+                }.orEmpty()
+                if (content.isBlank()) {
+                    Toast.makeText(this, "Selected file is empty", Toast.LENGTH_SHORT).show()
+                    return@registerForActivityResult
+                }
+                selectedFileText = content
+                selectedFileName = uri.lastPathSegment ?: "text_file.txt"
+                tvSelectedFile?.text = "File: $selectedFileName (${selectedFileText.length} chars)"
+                Toast.makeText(this, "Loaded: $selectedFileName", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                Toast.makeText(this, "Cannot read file: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
 
     private val systemReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -93,6 +125,7 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
         setupTabs()
         setupDevices()
         setupKeyboard()
+        setupHumanTyping()
         setupTouchpad()
 
         ContextCompat.registerReceiver(
@@ -115,6 +148,7 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
     }
 
     override fun onDestroy() {
+        hid.stopTyping()
         try { unregisterReceiver(systemReceiver) } catch (e: IllegalArgumentException) { /* ignore */ }
         hid.stop()
         super.onDestroy()
@@ -332,6 +366,74 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
         val start = makeKeyButton("Start")
         start.setOnClickListener { hid.tapModifier(HidMod.GUI) }
         row.addView(start)
+    }
+
+    private fun setupHumanTyping() {
+        tvSelectedFile = findViewById(resources.getIdentifier("tvSelectedFile", "id", packageName))
+        tvTypingStatus = findViewById(resources.getIdentifier("tvTypingStatus", "id", packageName))
+        btnPickFile = findViewById(resources.getIdentifier("btnPickFile", "id", packageName))
+        btnStartHumanType = findViewById(resources.getIdentifier("btnStartHumanType", "id", packageName))
+        btnPauseTyping = findViewById(resources.getIdentifier("btnPauseTyping", "id", packageName))
+        btnStopTyping = findViewById(resources.getIdentifier("btnStopTyping", "id", packageName))
+
+        btnStopTyping?.isEnabled = false
+        btnPauseTyping?.isEnabled = false
+
+        hid.typingProgressListener = object : HidController.TypingProgressListener {
+            override fun onTypingProgress(sent: Int, total: Int, isRunning: Boolean, isPaused: Boolean) {
+                val statusText = when {
+                    !isRunning -> "Idle ($sent/$total)"
+                    isPaused -> "Paused ($sent/$total)"
+                    else -> "Human typing... ($sent/$total)"
+                }
+                tvTypingStatus?.text = statusText
+                btnStopTyping?.isEnabled = isRunning
+                btnPauseTyping?.isEnabled = isRunning
+            }
+
+            override fun onTypingFinished(stoppedByUser: Boolean) {
+                Toast.makeText(
+                    this@MainActivity,
+                    if (stoppedByUser) "Typing stopped" else "Typing finished",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
+        btnPickFile?.setOnClickListener {
+            filePickerLauncher.launch("text/*")
+        }
+
+        btnStartHumanType?.setOnClickListener {
+            if (!hid.isConnected) {
+                Toast.makeText(this, "Connect device first", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val textToType = if (selectedFileText.isNotEmpty()) {
+                selectedFileText
+            } else {
+                keyInput.text?.toString().orEmpty()
+            }
+            if (textToType.isEmpty()) {
+                Toast.makeText(this, "Pick a text file or type text first", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            hid.startHumanTyping(
+                text = textToType,
+                extraModifiers = mods.current(),
+                minDelayMs = 55L,
+                maxDelayMs = 155L,
+                typoChancePercent = 3
+            )
+        }
+
+        btnPauseTyping?.setOnClickListener {
+            hid.pauseOrResumeTyping()
+        }
+
+        btnStopTyping?.setOnClickListener {
+            hid.stopTyping()
+        }
     }
 
     private fun makeKeyButton(label: String): MaterialButton {

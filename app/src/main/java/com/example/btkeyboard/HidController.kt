@@ -425,7 +425,8 @@ class HidController(context: Context, private val listener: Listener) {
         pendX.set(0); pendY.set(0); pendWheel.set(0)
         sendHandler.post { buttons = 0 }
     }
-// ------------------------------------------------------------------ human typing
+
+    // ------------------------------------------------------------------ human typing
 
     @Volatile private var typingActive = false
     @Volatile private var typingPaused = false
@@ -583,3 +584,4 @@ class HidController(context: Context, private val listener: Listener) {
             }
         }
     }
+}

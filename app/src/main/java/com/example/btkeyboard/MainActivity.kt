@@ -6,6 +6,7 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -25,6 +26,12 @@ import com.google.android.material.tabs.TabLayout
 @SuppressLint("MissingPermission")
 class MainActivity : AppCompatActivity(), HidController.Listener {
 
+    private data class SpeedOption(
+        val label: String,
+        val minDelayMs: Long,
+        val maxDelayMs: Long
+    )
+
     private lateinit var hid: HidController
     private var btAdapter: BluetoothAdapter? = null
 
@@ -41,14 +48,33 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
     private var btnToggleWords: MaterialButton? = null
     private var btnTogglePauses: MaterialButton? = null
     private var btnToggleFlow: MaterialButton? = null
+    private var btnSpeedSetting: MaterialButton? = null
+    private var btnTypoRateSetting: MaterialButton? = null
+    private var btnWordRateSetting: MaterialButton? = null
 
     private var lastStatus: HidController.Status = HidController.Status.REGISTERING
     private var lastStatusMessage: String = "Registering HID..."
+
+    private val speedOptions = listOf(
+        SpeedOption("12-20 WPM", 500L, 1100L),
+        SpeedOption("8-14 WPM", 780L, 1550L),
+        SpeedOption("18-26 WPM", 340L, 760L),
+        SpeedOption("25-35 WPM", 240L, 520L)
+    )
+    private val typoRateOptions = listOf(0, 3, 6, 10)
+    private val wordRateOptions = listOf(0, 7, 14, 22)
 
     private var charTyposEnabled = true
     private var wordTyposEnabled = true
     private var humanPausesEnabled = true
     private var realismFlowEnabled = true
+    private var speedIndex = 0
+    private var typoRateIndex = 1
+    private var wordRateIndex = 1
+
+    private val prefs by lazy {
+        getSharedPreferences("human_typing_prefs", Context.MODE_PRIVATE)
+    }
 
     private val requestBtPermissions = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -77,6 +103,8 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        loadSavedSettings()
+
         btAdapter = getSystemService(BluetoothManager::class.java)?.adapter
         statusBanner = findViewById(resources.getIdentifier("statusBanner", "id", packageName))
         statusBanner?.setOnClickListener {
@@ -100,6 +128,28 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
         } else {
             ensurePermissionsAndStart()
         }
+    }
+
+    private fun loadSavedSettings() {
+        charTyposEnabled = prefs.getBoolean("char_typos", true)
+        wordTyposEnabled = prefs.getBoolean("word_typos", true)
+        humanPausesEnabled = prefs.getBoolean("human_pauses", true)
+        realismFlowEnabled = prefs.getBoolean("realism_flow", true)
+        speedIndex = prefs.getInt("speed_idx", 0).coerceIn(0, speedOptions.lastIndex)
+        typoRateIndex = prefs.getInt("typo_rate_idx", 1).coerceIn(0, typoRateOptions.lastIndex)
+        wordRateIndex = prefs.getInt("word_rate_idx", 1).coerceIn(0, wordRateOptions.lastIndex)
+    }
+
+    private fun saveSettings() {
+        prefs.edit()
+            .putBoolean("char_typos", charTyposEnabled)
+            .putBoolean("word_typos", wordTyposEnabled)
+            .putBoolean("human_pauses", humanPausesEnabled)
+            .putBoolean("realism_flow", realismFlowEnabled)
+            .putInt("speed_idx", speedIndex)
+            .putInt("typo_rate_idx", typoRateIndex)
+            .putInt("word_rate_idx", wordRateIndex)
+            .apply()
     }
 
     private fun ensurePermissionsAndStart() {
@@ -233,6 +283,17 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
         btn.alpha = if (enabled) 1.0f else 0.55f
     }
 
+    private fun refreshControlButtonsUi() {
+        updateToggleButtonUi(btnToggleTypos, "Typos", charTyposEnabled)
+        updateToggleButtonUi(btnToggleWords, "Words", wordTyposEnabled)
+        updateToggleButtonUi(btnTogglePauses, "Pauses", humanPausesEnabled)
+        updateToggleButtonUi(btnToggleFlow, "Flow", realismFlowEnabled)
+
+        btnSpeedSetting?.text = "Speed: ${speedOptions[speedIndex].label}"
+        btnTypoRateSetting?.text = "Typo Rate: ${typoRateOptions[typoRateIndex]}%"
+        btnWordRateSetting?.text = "Word Rate: ${wordRateOptions[wordRateIndex]}%"
+    }
+
     private fun setupBehaviorToggleButtons() {
         val targetContainer = findViewById<ViewGroup?>(resources.getIdentifier("panelKeyboard", "id", packageName))
             ?: (btnStartHumanType?.parent as? ViewGroup)
@@ -243,10 +304,16 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
             orientation = LinearLayout.VERTICAL
             setPadding(0, pad, 0, pad)
         }
-        val row1 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
+        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val row2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            topMargin = pad
+        }
+        val row3 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            topMargin = pad
+        }
+        val row4 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             topMargin = pad
         }
@@ -255,40 +322,68 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
             marginEnd = pad
         }
         val rightLp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        val fullLp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
 
         btnToggleTypos = MaterialButton(this).apply {
-            updateToggleButtonUi(this, "Typos", charTyposEnabled)
             setOnClickListener {
                 charTyposEnabled = !charTyposEnabled
-                updateToggleButtonUi(this, "Typos", charTyposEnabled)
+                saveSettings()
+                refreshControlButtonsUi()
                 Toast.makeText(this@MainActivity, "Typos ${if (charTyposEnabled) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
             }
         }
 
         btnToggleWords = MaterialButton(this).apply {
-            updateToggleButtonUi(this, "Words", wordTyposEnabled)
             setOnClickListener {
                 wordTyposEnabled = !wordTyposEnabled
-                updateToggleButtonUi(this, "Words", wordTyposEnabled)
+                saveSettings()
+                refreshControlButtonsUi()
                 Toast.makeText(this@MainActivity, "Words ${if (wordTyposEnabled) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
             }
         }
 
         btnTogglePauses = MaterialButton(this).apply {
-            updateToggleButtonUi(this, "Pauses", humanPausesEnabled)
             setOnClickListener {
                 humanPausesEnabled = !humanPausesEnabled
-                updateToggleButtonUi(this, "Pauses", humanPausesEnabled)
+                saveSettings()
+                refreshControlButtonsUi()
                 Toast.makeText(this@MainActivity, "Pauses ${if (humanPausesEnabled) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
             }
         }
 
         btnToggleFlow = MaterialButton(this).apply {
-            updateToggleButtonUi(this, "Flow", realismFlowEnabled)
             setOnClickListener {
                 realismFlowEnabled = !realismFlowEnabled
-                updateToggleButtonUi(this, "Flow", realismFlowEnabled)
+                saveSettings()
+                refreshControlButtonsUi()
                 Toast.makeText(this@MainActivity, "Flow ${if (realismFlowEnabled) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnSpeedSetting = MaterialButton(this).apply {
+            setOnClickListener {
+                speedIndex = (speedIndex + 1) % speedOptions.size
+                saveSettings()
+                refreshControlButtonsUi()
+                Toast.makeText(this@MainActivity, "Speed: ${speedOptions[speedIndex].label}", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnTypoRateSetting = MaterialButton(this).apply {
+            setOnClickListener {
+                typoRateIndex = (typoRateIndex + 1) % typoRateOptions.size
+                saveSettings()
+                refreshControlButtonsUi()
+                Toast.makeText(this@MainActivity, "Typo rate: ${typoRateOptions[typoRateIndex]}%", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnWordRateSetting = MaterialButton(this).apply {
+            setOnClickListener {
+                wordRateIndex = (wordRateIndex + 1) % wordRateOptions.size
+                saveSettings()
+                refreshControlButtonsUi()
+                Toast.makeText(this@MainActivity, "Word typo rate: ${wordRateOptions[wordRateIndex]}%", Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -296,11 +391,17 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
         row1.addView(btnToggleWords, rightLp)
         row2.addView(btnTogglePauses, leftLp)
         row2.addView(btnToggleFlow, rightLp)
+        row3.addView(btnTypoRateSetting, leftLp)
+        row3.addView(btnWordRateSetting, rightLp)
+        row4.addView(btnSpeedSetting, fullLp)
 
         wrapper.addView(row1, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         wrapper.addView(row2, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        wrapper.addView(row3, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        wrapper.addView(row4, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
-        // Existing buttons/views ko hataye bina end mein clean add karein
+        refreshControlButtonsUi()
+
         targetContainer.addView(
             wrapper,
             ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -350,13 +451,14 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
                 Toast.makeText(this, "Paste or type text first", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
+            val selectedSpeed = speedOptions[speedIndex]
             hid.startHumanTyping(
                 text = textToType,
                 extraModifiers = 0,
-                minDelayMs = 500L,
-                maxDelayMs = 1100L,
-                typoChancePercent = 3,
-                wordTypoChancePercent = 7,
+                minDelayMs = selectedSpeed.minDelayMs,
+                maxDelayMs = selectedSpeed.maxDelayMs,
+                typoChancePercent = typoRateOptions[typoRateIndex],
+                wordTypoChancePercent = wordRateOptions[wordRateIndex],
                 enableCharTypos = charTyposEnabled,
                 enableWordTypos = wordTyposEnabled,
                 enableHumanPauses = humanPausesEnabled,

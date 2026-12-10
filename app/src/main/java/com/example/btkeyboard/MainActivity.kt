@@ -40,6 +40,11 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
     private var lastStatus: HidController.Status = HidController.Status.REGISTERING
     private var lastStatusMessage: String = "Registering HID..."
 
+    private var charTyposEnabled = true
+    private var wordTyposEnabled = true
+    private var humanPausesEnabled = true
+    private var realismFlowEnabled = true
+
     private val requestBtPermissions = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
@@ -217,12 +222,67 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
         }
     }
 
+    private fun setupBehaviorToggleButtons() {
+        val parentGroup = (btnStartHumanType?.parent as? ViewGroup)
+            ?: findViewById<ViewGroup?>(resources.getIdentifier("panelKeyboard", "id", packageName))
+            ?: return
+
+        val pad = (6 * resources.displayMetrics.density).toInt()
+        val row1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, pad, 0, pad / 2)
+        }
+        val row2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, pad / 2, 0, pad)
+        }
+
+        fun makeToggle(initial: Boolean, title: String, onToggle: (Boolean) -> Unit): MaterialButton {
+            var state = initial
+            fun syncText(btn: MaterialButton) {
+                btn.text = "$title: ${if (state) "ON" else "OFF"}"
+                btn.alpha = if (state) 1.0f else 0.6f
+            }
+            return MaterialButton(this).apply {
+                syncText(this)
+                setOnClickListener {
+                    state = !state
+                    onToggle(state)
+                    syncText(this)
+                }
+            }
+        }
+
+        val leftLp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = pad
+        }
+        val rightLp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+
+        row1.addView(makeToggle(charTyposEnabled, "Typos") { charTyposEnabled = it }, leftLp)
+        row1.addView(makeToggle(wordTyposEnabled, "Words") { wordTyposEnabled = it }, rightLp)
+
+        row2.addView(makeToggle(humanPausesEnabled, "Pauses") { humanPausesEnabled = it }, leftLp)
+        row2.addView(makeToggle(realismFlowEnabled, "Flow") { realismFlowEnabled = it }, rightLp)
+
+        val anchor = btnStartHumanType
+        val idx = if (anchor != null) parentGroup.indexOfChild(anchor) else -1
+        if (idx >= 0) {
+            parentGroup.addView(row1, idx)
+            parentGroup.addView(row2, idx + 1)
+        } else {
+            parentGroup.addView(row1)
+            parentGroup.addView(row2)
+        }
+    }
+
     private fun setupHumanTyping() {
         etHumanText = findViewById(resources.getIdentifier("etHumanText", "id", packageName))
         tvTypingStatus = findViewById(resources.getIdentifier("tvTypingStatus", "id", packageName))
         btnStartHumanType = findViewById(resources.getIdentifier("btnStartHumanType", "id", packageName))
         btnPauseTyping = findViewById(resources.getIdentifier("btnPauseTyping", "id", packageName))
         btnStopTyping = findViewById(resources.getIdentifier("btnStopTyping", "id", packageName))
+
+        setupBehaviorToggleButtons()
 
         btnStopTyping?.isEnabled = false
         btnPauseTyping?.isEnabled = false
@@ -261,10 +321,14 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
             hid.startHumanTyping(
                 text = textToType,
                 extraModifiers = 0,
-                minDelayMs = 55L,
-                maxDelayMs = 155L,
+                minDelayMs = 500L,
+                maxDelayMs = 1100L,
                 typoChancePercent = 3,
-                wordTypoChancePercent = 7
+                wordTypoChancePercent = 7,
+                enableCharTypos = charTyposEnabled,
+                enableWordTypos = wordTyposEnabled,
+                enableHumanPauses = humanPausesEnabled,
+                enableRealismFlow = realismFlowEnabled
             )
         }
 

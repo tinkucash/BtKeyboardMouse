@@ -304,25 +304,31 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
             orientation = LinearLayout.VERTICAL
             setPadding(0, pad, 0, pad)
         }
+
+        val rowLp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+        val topRowLp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            topMargin = pad
+        }
+
         val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val row2 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            topMargin = pad
-        }
-        val row3 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            topMargin = pad
-        }
-        val row4 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            topMargin = pad
-        }
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val row3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val row4 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
 
         val leftLp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
             marginEnd = pad
         }
         val rightLp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        val fullLp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        val fullLp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
 
         btnToggleTypos = MaterialButton(this).apply {
             setOnClickListener {
@@ -395,10 +401,10 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
         row3.addView(btnWordRateSetting, rightLp)
         row4.addView(btnSpeedSetting, fullLp)
 
-        wrapper.addView(row1, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        wrapper.addView(row2, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        wrapper.addView(row3, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        wrapper.addView(row4, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        wrapper.addView(row1, rowLp)
+        wrapper.addView(row2, topRowLp)
+        wrapper.addView(row3, topRowLp)
+        wrapper.addView(row4, topRowLp)
 
         refreshControlButtonsUi()
 

@@ -10,7 +10,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.View
+import android.view.ViewGroup
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -26,11 +29,16 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
     private var btAdapter: BluetoothAdapter? = null
 
     private var statusBanner: TextView? = null
+    private var panelDevices: ViewGroup? = null
+    private var devicesContainer: LinearLayout? = null
     private var etHumanText: EditText? = null
     private var tvTypingStatus: TextView? = null
     private var btnStartHumanType: MaterialButton? = null
     private var btnPauseTyping: MaterialButton? = null
     private var btnStopTyping: MaterialButton? = null
+
+    private var lastStatus: HidController.Status = HidController.Status.REGISTERING
+    private var lastStatusMessage: String = "Registering HID..."
 
     private val requestBtPermissions = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -61,10 +69,20 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
 
         btAdapter = getSystemService(BluetoothManager::class.java)?.adapter
         statusBanner = findViewById(resources.getIdentifier("statusBanner", "id", packageName))
+        statusBanner?.setOnClickListener {
+            if (btAdapter?.isEnabled != true) {
+                enableBtLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+            } else if (hid.needsStart || lastStatus == HidController.Status.ERROR) {
+                hid.restart()
+            } else {
+                hid.start()
+            }
+        }
 
         hid = HidController(this, this)
 
         setupTabs()
+        setupDevicesPanel()
         setupHumanTyping()
 
         if (btAdapter != null && btAdapter?.isEnabled != true) {
@@ -102,9 +120,9 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
 
     private fun setupTabs() {
         val tabs = findViewById<TabLayout?>(resources.getIdentifier("tabs", "id", packageName)) ?: return
-        val panelDevices = findViewById<android.view.View?>(resources.getIdentifier("panelDevices", "id", packageName))
-        val panelKeyboard = findViewById<android.view.View?>(resources.getIdentifier("panelKeyboard", "id", packageName))
-        val panelTouchpad = findViewById<android.view.View?>(resources.getIdentifier("panelTouchpad", "id", packageName))
+        panelDevices = findViewById(resources.getIdentifier("panelDevices", "id", packageName))
+        val panelKeyboard = findViewById<View?>(resources.getIdentifier("panelKeyboard", "id", packageName))
+        val panelTouchpad = findViewById<View?>(resources.getIdentifier("panelTouchpad", "id", packageName))
 
         if (tabs.tabCount == 0) {
             tabs.addTab(tabs.newTab().setText("Devices"))
@@ -113,9 +131,12 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
         }
 
         fun showTab(position: Int) {
-            panelDevices?.visibility = if (position == 0) android.view.View.VISIBLE else android.view.View.GONE
-            panelKeyboard?.visibility = if (position == 1) android.view.View.VISIBLE else android.view.View.GONE
-            panelTouchpad?.visibility = if (position == 2) android.view.View.VISIBLE else android.view.View.GONE
+            panelDevices?.visibility = if (position == 0) View.VISIBLE else View.GONE
+            panelKeyboard?.visibility = if (position == 1) View.VISIBLE else View.GONE
+            panelTouchpad?.visibility = if (position == 2) View.VISIBLE else View.GONE
+            if (position == 0) {
+                refreshPairedDevicesList()
+            }
         }
 
         showTab(tabs.selectedTabPosition.coerceAtLeast(0))
@@ -126,8 +147,74 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
             }
 
             override fun onTabUnselected(tab: TabLayout.Tab?) = Unit
-            override fun onTabReselected(tab: TabLayout.Tab?) = Unit
+            override fun onTabReselected(tab: TabLayout.Tab?) {
+                showTab(tab?.position ?: 0)
+            }
         })
+    }
+
+    private fun setupDevicesPanel() {
+        val hostGroup = panelDevices ?: return
+        val listLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = (12 * resources.displayMetrics.density).toInt()
+            setPadding(pad, pad, pad, pad)
+        }
+        hostGroup.addView(
+            listLayout,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        devicesContainer = listLayout
+        refreshPairedDevicesList()
+    }
+
+    private fun refreshPairedDevicesList() {
+        val container = devicesContainer ?: return
+        container.removeAllViews()
+
+        val paired: List<BluetoothDevice> = try {
+            btAdapter?.bondedDevices?.toList().orEmpty()
+        } catch (_: SecurityException) {
+            emptyList()
+        }
+
+        val infoText = TextView(this).apply {
+            text = if (paired.isEmpty()) {
+                "No paired Bluetooth devices found. Pair your PC in Bluetooth settings first."
+            } else {
+                "Tap a paired device to connect/disconnect HID:"
+            }
+        }
+        container.addView(infoText)
+
+        for (device in paired) {
+            val state = hid.stateOf(device)
+            val stateLabel = when (state) {
+                BluetoothProfile.STATE_CONNECTED -> "Connected (Tap to disconnect)"
+                BluetoothProfile.STATE_CONNECTING -> "Connecting..."
+                BluetoothProfile.STATE_DISCONNECTING -> "Disconnecting..."
+                else -> "Disconnected (Tap to connect)"
+            }
+            val btn = MaterialButton(this).apply {
+                text = "${device.displayName()} — $stateLabel"
+                setOnClickListener {
+                    if (state == BluetoothProfile.STATE_CONNECTED) {
+                        hid.disconnect(device)
+                    } else {
+                        hid.connect(device)
+                    }
+                }
+            }
+            container.addView(
+                btn,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = (8 * resources.displayMetrics.density).toInt()
+                }
+            )
+        }
     }
 
     private fun setupHumanTyping() {
@@ -190,7 +277,9 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
         }
     }
 
-    override fun onStatus(status: HidController.Status, message: String) {
+    private fun applyBannerStyle(status: HidController.Status, message: String) {
+        lastStatus = status
+        lastStatusMessage = message
         statusBanner?.text = message
         val bgColor = when (status) {
             HidController.Status.CONNECTED -> 0xFF1B5E20.toInt()
@@ -201,6 +290,10 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
         statusBanner?.setBackgroundColor(bgColor)
     }
 
+    override fun onStatus(status: HidController.Status, message: String) {
+        applyBannerStyle(status, message)
+    }
+
     override fun onDevicesChanged() {
         val paired: Set<BluetoothDevice> = try {
             btAdapter?.bondedDevices ?: emptySet()
@@ -209,8 +302,14 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
         }
         val connectedDevice = paired.firstOrNull { hid.stateOf(it) == BluetoothProfile.STATE_CONNECTED }
         if (connectedDevice != null) {
-            statusBanner?.text = "Connected to ${connectedDevice.displayName()}"
+            applyBannerStyle(
+                HidController.Status.CONNECTED,
+                "Connected to ${connectedDevice.displayName()}"
+            )
+        } else if (lastStatus == HidController.Status.CONNECTED) {
+            applyBannerStyle(HidController.Status.DISCONNECTED, "Disconnected")
         }
+        refreshPairedDevicesList()
     }
 
     override fun onDestroy() {

@@ -37,6 +37,11 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
     private var btnPauseTyping: MaterialButton? = null
     private var btnStopTyping: MaterialButton? = null
 
+    private var btnToggleTypos: MaterialButton? = null
+    private var btnToggleWords: MaterialButton? = null
+    private var btnTogglePauses: MaterialButton? = null
+    private var btnToggleFlow: MaterialButton? = null
+
     private var lastStatus: HidController.Status = HidController.Status.REGISTERING
     private var lastStatusMessage: String = "Registering HID..."
 
@@ -222,35 +227,28 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
         }
     }
 
+    private fun updateToggleButtonUi(btn: MaterialButton?, label: String, enabled: Boolean) {
+        btn ?: return
+        btn.text = "$label: ${if (enabled) "ON" else "OFF"}"
+        btn.alpha = if (enabled) 1.0f else 0.55f
+    }
+
     private fun setupBehaviorToggleButtons() {
-        val parentGroup = (btnStartHumanType?.parent as? ViewGroup)
-            ?: findViewById<ViewGroup?>(resources.getIdentifier("panelKeyboard", "id", packageName))
+        val targetContainer = findViewById<ViewGroup?>(resources.getIdentifier("panelKeyboard", "id", packageName))
+            ?: (btnStartHumanType?.parent as? ViewGroup)
             ?: return
 
         val pad = (6 * resources.displayMetrics.density).toInt()
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, pad, 0, pad)
+        }
         val row1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, pad, 0, pad / 2)
         }
         val row2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, pad / 2, 0, pad)
-        }
-
-        fun makeToggle(initial: Boolean, title: String, onToggle: (Boolean) -> Unit): MaterialButton {
-            var state = initial
-            fun syncText(btn: MaterialButton) {
-                btn.text = "$title: ${if (state) "ON" else "OFF"}"
-                btn.alpha = if (state) 1.0f else 0.6f
-            }
-            return MaterialButton(this).apply {
-                syncText(this)
-                setOnClickListener {
-                    state = !state
-                    onToggle(state)
-                    syncText(this)
-                }
-            }
+            topMargin = pad
         }
 
         val leftLp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -258,21 +256,55 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
         }
         val rightLp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
 
-        row1.addView(makeToggle(charTyposEnabled, "Typos") { charTyposEnabled = it }, leftLp)
-        row1.addView(makeToggle(wordTyposEnabled, "Words") { wordTyposEnabled = it }, rightLp)
-
-        row2.addView(makeToggle(humanPausesEnabled, "Pauses") { humanPausesEnabled = it }, leftLp)
-        row2.addView(makeToggle(realismFlowEnabled, "Flow") { realismFlowEnabled = it }, rightLp)
-
-        val anchor = btnStartHumanType
-        val idx = if (anchor != null) parentGroup.indexOfChild(anchor) else -1
-        if (idx >= 0) {
-            parentGroup.addView(row1, idx)
-            parentGroup.addView(row2, idx + 1)
-        } else {
-            parentGroup.addView(row1)
-            parentGroup.addView(row2)
+        btnToggleTypos = MaterialButton(this).apply {
+            updateToggleButtonUi(this, "Typos", charTyposEnabled)
+            setOnClickListener {
+                charTyposEnabled = !charTyposEnabled
+                updateToggleButtonUi(this, "Typos", charTyposEnabled)
+                Toast.makeText(this@MainActivity, "Typos ${if (charTyposEnabled) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
+            }
         }
+
+        btnToggleWords = MaterialButton(this).apply {
+            updateToggleButtonUi(this, "Words", wordTyposEnabled)
+            setOnClickListener {
+                wordTyposEnabled = !wordTyposEnabled
+                updateToggleButtonUi(this, "Words", wordTyposEnabled)
+                Toast.makeText(this@MainActivity, "Words ${if (wordTyposEnabled) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnTogglePauses = MaterialButton(this).apply {
+            updateToggleButtonUi(this, "Pauses", humanPausesEnabled)
+            setOnClickListener {
+                humanPausesEnabled = !humanPausesEnabled
+                updateToggleButtonUi(this, "Pauses", humanPausesEnabled)
+                Toast.makeText(this@MainActivity, "Pauses ${if (humanPausesEnabled) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnToggleFlow = MaterialButton(this).apply {
+            updateToggleButtonUi(this, "Flow", realismFlowEnabled)
+            setOnClickListener {
+                realismFlowEnabled = !realismFlowEnabled
+                updateToggleButtonUi(this, "Flow", realismFlowEnabled)
+                Toast.makeText(this@MainActivity, "Flow ${if (realismFlowEnabled) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        row1.addView(btnToggleTypos, leftLp)
+        row1.addView(btnToggleWords, rightLp)
+        row2.addView(btnTogglePauses, leftLp)
+        row2.addView(btnToggleFlow, rightLp)
+
+        wrapper.addView(row1, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        wrapper.addView(row2, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
+        // Existing buttons/views ko hataye bina end mein clean add karein
+        targetContainer.addView(
+            wrapper,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
     }
 
     private fun setupHumanTyping() {

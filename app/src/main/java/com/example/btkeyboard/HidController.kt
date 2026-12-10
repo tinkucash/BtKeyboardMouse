@@ -461,24 +461,124 @@ class HidController(context: Context, private val listener: Listener) {
     }
 
     /**
-     * Types text with human-like timing, natural pauses, and occasional typo + backspace.
+     * Types text with realistic human behavior: variable speed, pace drift,
+     * thinking pauses after sentences/newlines, occasional double-letter slip,
+     * single-key typo + backspace, and whole-word typo + erase + retype.
      */
     fun startHumanTyping(
         text: String,
         extraModifiers: Int = 0,
         minDelayMs: Long = 55L,
         maxDelayMs: Long = 155L,
-        typoChancePercent: Int = 3
+        typoChancePercent: Int = 3,
+        wordTypoChancePercent: Int = 7
     ) {
         if (text.isEmpty()) return
         stopTyping()
 
         val rng = java.util.Random()
-        val typoMap = mapOf(
+        val charTypoMap = mapOf(
             'a' to 's', 's' to 'd', 'd' to 'f', 'f' to 'g', 'e' to 'r', 'r' to 't',
             't' to 'y', 'i' to 'o', 'o' to 'p', 'n' to 'm', 'm' to 'n', 'h' to 'j',
-            'k' to 'l', 'c' to 'v', 'v' to 'b'
+            'k' to 'l', 'c' to 'v', 'v' to 'b', 'u' to 'i', 'l' to 'k'
         )
+        val commonWrongWords = mapOf(
+            "the" to "teh",
+            "and" to "adn",
+            "with" to "wiht",
+            "that" to "taht",
+            "this" to "tihs",
+            "from" to "form",
+            "have" to "hvae",
+            "which" to "whcih",
+            "would" to "woudl",
+            "there" to "tehre",
+            "because" to "becuase",
+            "people" to "poeple"
+        )
+
+        var paceFactor = 1.0
+        var charsSincePaceShift = 0
+
+        fun updatePace() {
+            charsSincePaceShift++
+            if (charsSincePaceShift >= 18 + rng.nextInt(15)) {
+                charsSincePaceShift = 0
+                paceFactor = 0.85 + (rng.nextDouble() * 0.35) // 0.85x to 1.20x
+            }
+        }
+
+        fun scaledDelay(baseMs: Long): Long =
+            (baseMs * paceFactor).toLong().coerceAtLeast(18L)
+
+        fun sleepInterruptible(durationMs: Long) {
+            var remaining = durationMs
+            while (remaining > 0L && !typingStopRequested) {
+                if (typingPaused) {
+                    Thread.sleep(100L)
+                    continue
+                }
+                val step = minOf(50L, remaining)
+                Thread.sleep(step)
+                remaining -= step
+            }
+        }
+
+        fun sendCharNow(d: BluetoothDevice, ch: Char) {
+            val key = AsciiToHid.lookup(ch) ?: return
+            sendKeyboard(d, extraModifiers or key.modifier, key.usage)
+            sendKeyboard(d, 0, 0)
+        }
+
+        fun eraseChars(d: BluetoothDevice, count: Int) {
+            repeat(count) {
+                if (typingStopRequested) return
+                sendKeyboard(d, 0, HidKeys.BACKSPACE)
+                sendKeyboard(d, 0, 0)
+                sleepInterruptible(scaledDelay((50 + rng.nextInt(60)).toLong()))
+            }
+        }
+
+        fun makeWrongWord(word: String): String {
+            val lower = word.lowercase()
+            commonWrongWords[lower]?.let { mapped ->
+                return if (word.firstOrNull()?.isUpperCase() == true) {
+                    mapped.replaceFirstChar { it.uppercaseChar() }
+                } else {
+                    mapped
+                }
+            }
+            if (word.length >= 2) {
+                val chars = word.toCharArray()
+                val idx = rng.nextInt(chars.size)
+                val replacement = charTypoMap[chars[idx].lowercaseChar()] ?: 'x'
+                chars[idx] = if (chars[idx].isUpperCase()) replacement.uppercaseChar() else replacement
+                return String(chars)
+            }
+            return word + "x"
+        }
+
+        // Tokenize into words and non-word segments (spaces, newlines, punctuation)
+        val tokens = mutableListOf<Pair<String, Boolean>>()
+        val sb = StringBuilder()
+        var currentIsWord: Boolean? = null
+        for (ch in text) {
+            val isWordChar = ch.isLetterOrDigit()
+            if (currentIsWord == null) {
+                currentIsWord = isWordChar
+                sb.append(ch)
+            } else if (currentIsWord == isWordChar) {
+                sb.append(ch)
+            } else {
+                tokens.add(sb.toString() to currentIsWord)
+                sb.clear()
+                sb.append(ch)
+                currentIsWord = isWordChar
+            }
+        }
+        if (sb.isNotEmpty() && currentIsWord != null) {
+            tokens.add(sb.toString() to currentIsWord)
+        }
 
         sendHandler.post {
             typingStopRequested = false
@@ -492,7 +592,7 @@ class HidController(context: Context, private val listener: Listener) {
             }
 
             try {
-                for (ch in text) {
+                for ((segment, isWord) in tokens) {
                     while (typingPaused && !typingStopRequested) {
                         mainHandler.post {
                             typingProgressListener?.onTypingProgress(sent, total, isRunning = true, isPaused = true)
@@ -503,7 +603,6 @@ class HidController(context: Context, private val listener: Listener) {
                             break
                         }
                     }
-
                     if (typingStopRequested) break
 
                     val d = host
@@ -512,62 +611,122 @@ class HidController(context: Context, private val listener: Listener) {
                         break
                     }
 
-                    val key = AsciiToHid.lookup(ch)
-                    if (key != null) {
-                        val lower = ch.lowercaseChar()
-                        val wrongChar = typoMap[lower]
-                        val shouldTypo = wrongChar != null &&
-                            !ch.isUpperCase() &&
-                            rng.nextInt(100) < typoChancePercent
+                    val isPureWord = isWord && segment.all { it.isLetter() }
+                    val wordLengthFactor = when {
+                        !isPureWord -> 1.0
+                        segment.length <= 3 -> 0.88
+                        segment.length >= 7 -> 1.12
+                        else -> 1.0
+                    }
 
-                        if (shouldTypo) {
-                            val wrongKey = AsciiToHid.lookup(wrongChar!!)
-                            if (wrongKey != null) {
-                                sendKeyboard(d, extraModifiers or wrongKey.modifier, wrongKey.usage)
-                                sendKeyboard(d, 0, 0)
-                                Thread.sleep((140 + rng.nextInt(150)).toLong())
-                                if (typingStopRequested) break
-                                sendKeyboard(d, 0, HidKeys.BACKSPACE)
-                                sendKeyboard(d, 0, 0)
-                                Thread.sleep((70 + rng.nextInt(90)).toLong())
-                            }
+                    val doWrongWord = isPureWord &&
+                        segment.length >= 2 &&
+                        rng.nextInt(100) < wordTypoChancePercent
+
+                    if (doWrongWord) {
+                        val wrongWord = makeWrongWord(segment)
+                        for (wCh in wrongWord) {
+                            if (typingStopRequested) break
+                            sendCharNow(d, wCh)
+                            sleepInterruptible(scaledDelay((50 + rng.nextInt(95)).toLong()))
                         }
-
                         if (typingStopRequested) break
 
-                        sendKeyboard(d, extraModifiers or key.modifier, key.usage)
-                        sendKeyboard(d, 0, 0)
+                        // Pause as if spotting the mistake, erase wrong word, then retype
+                        sleepInterruptible((250 + rng.nextInt(340)).toLong())
+                        eraseChars(d, wrongWord.length)
+                        if (typingStopRequested) break
+                        sleepInterruptible((110 + rng.nextInt(150)).toLong())
                     }
 
-                    sent++
-                    val currentSent = sent
-                    mainHandler.post {
-                        typingProgressListener?.onTypingProgress(currentSent, total, isRunning = true, isPaused = typingPaused)
-                    }
-
-                    val baseDelay = if (maxDelayMs > minDelayMs) {
-                        minDelayMs + rng.nextInt((maxDelayMs - minDelayMs + 1).toInt())
-                    } else {
-                        minDelayMs
-                    }
-
-                    val extraPause = when (ch) {
-                        '\n' -> (260 + rng.nextInt(320)).toLong()
-                        '.', '!', '?' -> (180 + rng.nextInt(220)).toLong()
-                        ',', ';', ':' -> (100 + rng.nextInt(130)).toLong()
-                        ' ' -> rng.nextInt(75).toLong()
-                        else -> 0L
-                    }
-
-                    var remaining = baseDelay + extraPause
-                    while (remaining > 0L && !typingStopRequested) {
-                        if (typingPaused) {
-                            Thread.sleep(100L)
-                            continue
+                    for (ch in segment) {
+                        while (typingPaused && !typingStopRequested) {
+                            mainHandler.post {
+                                typingProgressListener?.onTypingProgress(sent, total, isRunning = true, isPaused = true)
+                            }
+                            try {
+                                Thread.sleep(100L)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
                         }
-                        val step = minOf(50L, remaining)
-                        Thread.sleep(step)
-                        remaining -= step
+                        if (typingStopRequested) break
+
+                        val currentHost = host
+                        if (currentHost == null) {
+                            typingStopRequested = true
+                            break
+                        }
+
+                        val key = AsciiToHid.lookup(ch)
+                        if (key != null) {
+                            if (!doWrongWord && ch.isLetter() && !ch.isUpperCase()) {
+                                val roll = rng.nextInt(100)
+                                val lower = ch.lowercaseChar()
+                                val wrongChar = charTypoMap[lower]
+
+                                if (wrongChar != null && roll < typoChancePercent) {
+                                    // Single-key typo + backspace
+                                    val wrongKey = AsciiToHid.lookup(wrongChar)
+                                    if (wrongKey != null) {
+                                        sendKeyboard(currentHost, extraModifiers or wrongKey.modifier, wrongKey.usage)
+                                        sendKeyboard(currentHost, 0, 0)
+                                        sleepInterruptible(scaledDelay((130 + rng.nextInt(140)).toLong()))
+                                        if (typingStopRequested) break
+                                        sendKeyboard(currentHost, 0, HidKeys.BACKSPACE)
+                                        sendKeyboard(currentHost, 0, 0)
+                                        sleepInterruptible(scaledDelay((65 + rng.nextInt(85)).toLong()))
+                                    }
+                                } else if (roll < typoChancePercent + 2) {
+                                    // Extra accidental key slip + backspace
+                                    sendKeyboard(currentHost, extraModifiers or key.modifier, key.usage)
+                                    sendKeyboard(currentHost, 0, 0)
+                                    sleepInterruptible(scaledDelay((110 + rng.nextInt(120)).toLong()))
+                                    if (typingStopRequested) break
+                                    sendKeyboard(currentHost, 0, HidKeys.BACKSPACE)
+                                    sendKeyboard(currentHost, 0, 0)
+                                    sleepInterruptible(scaledDelay((60 + rng.nextInt(70)).toLong()))
+                                }
+                            }
+                            if (typingStopRequested) break
+
+                            sendKeyboard(currentHost, extraModifiers or key.modifier, key.usage)
+                            sendKeyboard(currentHost, 0, 0)
+                            updatePace()
+                        }
+
+                        sent++
+                        val currentSent = sent
+                        mainHandler.post {
+                            typingProgressListener?.onTypingProgress(
+                                currentSent,
+                                total,
+                                isRunning = true,
+                                isPaused = typingPaused
+                            )
+                        }
+
+                        val baseDelay = if (maxDelayMs > minDelayMs) {
+                            minDelayMs + rng.nextInt((maxDelayMs - minDelayMs + 1).toInt())
+                        } else {
+                            minDelayMs
+                        }
+
+                        val wordAdjustedDelay = (baseDelay * wordLengthFactor).toLong()
+
+                        val extraPause = when (ch) {
+                            '\n' -> (280 + rng.nextInt(420)).toLong()
+                            '.', '!', '?' -> {
+                                val basePause = (180 + rng.nextInt(240)).toLong()
+                                if (rng.nextInt(100) < 35) basePause + (250 + rng.nextInt(400)).toLong()
+                                else basePause
+                            }
+                            ',', ';', ':' -> (100 + rng.nextInt(140)).toLong()
+                            ' ' -> rng.nextInt(80).toLong()
+                            else -> 0L
+                        }
+
+                        sleepInterruptible(scaledDelay(wordAdjustedDelay) + extraPause)
                     }
                 }
             } catch (_: InterruptedException) {

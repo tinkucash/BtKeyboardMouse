@@ -425,4 +425,161 @@ class HidController(context: Context, private val listener: Listener) {
         pendX.set(0); pendY.set(0); pendWheel.set(0)
         sendHandler.post { buttons = 0 }
     }
-}
+// ------------------------------------------------------------------ human typing
+
+    @Volatile private var typingActive = false
+    @Volatile private var typingPaused = false
+    @Volatile private var typingStopRequested = false
+
+    interface TypingProgressListener {
+        fun onTypingProgress(sent: Int, total: Int, isRunning: Boolean, isPaused: Boolean)
+        fun onTypingFinished(stoppedByUser: Boolean)
+    }
+
+    var typingProgressListener: TypingProgressListener? = null
+
+    fun isTypingRunning(): Boolean = typingActive
+    fun isTypingPaused(): Boolean = typingPaused
+
+    fun pauseOrResumeTyping() {
+        if (!typingActive) return
+        typingPaused = !typingPaused
+        val d = host
+        if (typingPaused && d != null) {
+            sendKeyboard(d, 0, 0)
+        }
+    }
+
+    fun stopTyping() {
+        typingStopRequested = true
+        typingPaused = false
+        val d = host
+        if (d != null) {
+            sendHandler.post { sendKeyboard(d, 0, 0) }
+        }
+    }
+
+    /**
+     * Types text with human-like timing, natural pauses, and occasional typo + backspace.
+     */
+    fun startHumanTyping(
+        text: String,
+        extraModifiers: Int = 0,
+        minDelayMs: Long = 55L,
+        maxDelayMs: Long = 155L,
+        typoChancePercent: Int = 3
+    ) {
+        if (text.isEmpty()) return
+        stopTyping()
+
+        val rng = java.util.Random()
+        val typoMap = mapOf(
+            'a' to 's', 's' to 'd', 'd' to 'f', 'f' to 'g', 'e' to 'r', 'r' to 't',
+            't' to 'y', 'i' to 'o', 'o' to 'p', 'n' to 'm', 'm' to 'n', 'h' to 'j',
+            'k' to 'l', 'c' to 'v', 'v' to 'b'
+        )
+
+        sendHandler.post {
+            typingStopRequested = false
+            typingPaused = false
+            typingActive = true
+
+            val total = text.length
+            var sent = 0
+            mainHandler.post {
+                typingProgressListener?.onTypingProgress(0, total, isRunning = true, isPaused = false)
+            }
+
+            try {
+                for (ch in text) {
+                    while (typingPaused && !typingStopRequested) {
+                        mainHandler.post {
+                            typingProgressListener?.onTypingProgress(sent, total, isRunning = true, isPaused = true)
+                        }
+                        try {
+                            Thread.sleep(100L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                    }
+
+                    if (typingStopRequested) break
+
+                    val d = host
+                    if (d == null) {
+                        typingStopRequested = true
+                        break
+                    }
+
+                    val key = AsciiToHid.lookup(ch)
+                    if (key != null) {
+                        val lower = ch.lowercaseChar()
+                        val wrongChar = typoMap[lower]
+                        val shouldTypo = wrongChar != null &&
+                            !ch.isUpperCase() &&
+                            rng.nextInt(100) < typoChancePercent
+
+                        if (shouldTypo) {
+                            val wrongKey = AsciiToHid.lookup(wrongChar!!)
+                            if (wrongKey != null) {
+                                sendKeyboard(d, extraModifiers or wrongKey.modifier, wrongKey.usage)
+                                sendKeyboard(d, 0, 0)
+                                Thread.sleep((140 + rng.nextInt(150)).toLong())
+                                if (typingStopRequested) break
+                                sendKeyboard(d, 0, HidKeys.BACKSPACE)
+                                sendKeyboard(d, 0, 0)
+                                Thread.sleep((70 + rng.nextInt(90)).toLong())
+                            }
+                        }
+
+                        if (typingStopRequested) break
+
+                        sendKeyboard(d, extraModifiers or key.modifier, key.usage)
+                        sendKeyboard(d, 0, 0)
+                    }
+
+                    sent++
+                    val currentSent = sent
+                    mainHandler.post {
+                        typingProgressListener?.onTypingProgress(currentSent, total, isRunning = true, isPaused = typingPaused)
+                    }
+
+                    val baseDelay = if (maxDelayMs > minDelayMs) {
+                        minDelayMs + rng.nextInt((maxDelayMs - minDelayMs + 1).toInt())
+                    } else {
+                        minDelayMs
+                    }
+
+                    val extraPause = when (ch) {
+                        '\n' -> (260 + rng.nextInt(320)).toLong()
+                        '.', '!', '?' -> (180 + rng.nextInt(220)).toLong()
+                        ',', ';', ':' -> (100 + rng.nextInt(130)).toLong()
+                        ' ' -> rng.nextInt(75).toLong()
+                        else -> 0L
+                    }
+
+                    var remaining = baseDelay + extraPause
+                    while (remaining > 0L && !typingStopRequested) {
+                        if (typingPaused) {
+                            Thread.sleep(100L)
+                            continue
+                        }
+                        val step = minOf(50L, remaining)
+                        Thread.sleep(step)
+                        remaining -= step
+                    }
+                }
+            } catch (_: InterruptedException) {
+                // stopped
+            } finally {
+                val stoppedByUser = typingStopRequested
+                typingActive = false
+                typingPaused = false
+                typingStopRequested = false
+                mainHandler.post {
+                    typingProgressListener?.onTypingProgress(sent, total, isRunning = false, isPaused = false)
+                    typingProgressListener?.onTypingFinished(stoppedByUser)
+                }
+            }
+        }
+    }

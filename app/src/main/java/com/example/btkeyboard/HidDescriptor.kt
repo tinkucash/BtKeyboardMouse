@@ -7,7 +7,7 @@ package com.example.btkeyboard
  * Mouse input report (4 bytes):    [buttons][x][y][wheel]  (relative, signed 8-bit)
  */
 object HidDescriptor {
-    const val REPORT_ID_KEYBOARD = 1
+    const val REPORT_ID_KEYBOARD = 1 
     const val REPORT_ID_MOUSE = 2
 
     private val RAW = intArrayOf(

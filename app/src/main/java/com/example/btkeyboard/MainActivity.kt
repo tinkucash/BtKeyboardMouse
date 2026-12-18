@@ -11,6 +11,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -23,6 +25,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.google.android.material.tabs.TabLayout
+import java.util.Random
 
 @SuppressLint("MissingPermission")
 class MainActivity : AppCompatActivity(), HidController.Listener {
@@ -54,6 +57,7 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
     private var btnSpeedSetting: Button? = null
     private var btnTypoRateSetting: Button? = null
     private var btnWordRateSetting: Button? = null
+    private var btnAutoAdjust: Button? = null
 
     private var lastStatus: HidController.Status = HidController.Status.REGISTERING
     private var lastStatusMessage: String = "Registering HID..."
@@ -71,9 +75,13 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
     private var wordTyposEnabled = true
     private var humanPausesEnabled = true
     private var realismFlowEnabled = true
+    private var autoModeEnabled = false
     private var speedIndex = 0
     private var typoRateIndex = 1
     private var wordRateIndex = 1
+
+    private val autoHandler = Handler(Looper.getMainLooper())
+    private var autoAdjustRunnable: Runnable? = null
 
     private val prefs by lazy {
         getSharedPreferences("human_typing_prefs", Context.MODE_PRIVATE)
@@ -130,6 +138,10 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
         setupDevicesPanel()
         setupHumanTyping()
 
+        if (autoModeEnabled) {
+            startAutoLoop()
+        }
+
         if (btAdapter != null && btAdapter?.isEnabled != true) {
             enableBtLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
         } else {
@@ -142,6 +154,7 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
         wordTyposEnabled = prefs.getBoolean("word_typos", true)
         humanPausesEnabled = prefs.getBoolean("human_pauses", true)
         realismFlowEnabled = prefs.getBoolean("realism_flow", true)
+        autoModeEnabled = prefs.getBoolean("auto_mode", false)
         speedIndex = prefs.getInt("speed_idx", 0).coerceIn(0, speedOptions.lastIndex)
         typoRateIndex = prefs.getInt("typo_rate_idx", 1).coerceIn(0, typoRateOptions.lastIndex)
         wordRateIndex = prefs.getInt("word_rate_idx", 1).coerceIn(0, wordRateOptions.lastIndex)
@@ -153,10 +166,79 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
             .putBoolean("word_typos", wordTyposEnabled)
             .putBoolean("human_pauses", humanPausesEnabled)
             .putBoolean("realism_flow", realismFlowEnabled)
+            .putBoolean("auto_mode", autoModeEnabled)
             .putInt("speed_idx", speedIndex)
             .putInt("typo_rate_idx", typoRateIndex)
             .putInt("word_rate_idx", wordRateIndex)
             .apply()
+    }
+
+    private fun applyAutoProfile(rng: Random = Random()) {
+        when (rng.nextInt(4)) {
+            0 -> { // Slow / thinking
+                speedIndex = 1 // 8-14 WPM
+                typoRateIndex = 1 // 3%
+                wordRateIndex = 0 // 0%
+                charTyposEnabled = true
+                wordTyposEnabled = false
+                humanPausesEnabled = true
+                realismFlowEnabled = true
+            }
+            1 -> { // Steady human
+                speedIndex = 0 // 12-20 WPM
+                typoRateIndex = 1 // 3%
+                wordRateIndex = 1 // 7%
+                charTyposEnabled = true
+                wordTyposEnabled = true
+                humanPausesEnabled = true
+                realismFlowEnabled = true
+            }
+            2 -> { // Fast burst
+                speedIndex = 3 // 25-35 WPM
+                typoRateIndex = 2 // 6%
+                wordRateIndex = 2 // 14%
+                charTyposEnabled = true
+                wordTyposEnabled = true
+                humanPausesEnabled = true
+                realismFlowEnabled = true
+            }
+            else -> { // Slight fatigue / drift
+                speedIndex = 2 // 18-26 WPM
+                typoRateIndex = 1 // 3%
+                wordRateIndex = 1 // 7%
+                charTyposEnabled = true
+                wordTyposEnabled = true
+                humanPausesEnabled = true
+                realismFlowEnabled = true
+            }
+        }
+        saveSettings()
+        refreshControlButtonsUi()
+    }
+
+    private fun startAutoLoop() {
+        stopAutoLoop()
+        val rng = Random()
+        autoAdjustRunnable = object : Runnable {
+            override fun run() {
+                if (!autoModeEnabled) return
+                applyAutoProfile(rng)
+
+                if (hid.isTypingRunning() && !hid.isTypingPaused()) {
+                    val selectedSpeed = speedOptions[speedIndex]
+                    hid.updateAutoSpeedRange(selectedSpeed.minDelayMs, selectedSpeed.maxDelayMs)
+                }
+
+                val nextMs = 4500L + rng.nextInt(7500)
+                autoHandler.postDelayed(this, nextMs)
+            }
+        }
+        autoHandler.postDelayed(autoAdjustRunnable!!, 5000L)
+    }
+
+    private fun stopAutoLoop() {
+        autoAdjustRunnable?.let { autoHandler.removeCallbacks(it) }
+        autoAdjustRunnable = null
     }
 
     private fun ensurePermissionsAndStart() {
@@ -250,7 +332,7 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
                 else -> "Disconnected (Tap to connect)"
             }
             val btn = Button(this).apply {
-                text = "${device.displayName()} — $stateLabel"
+                text = "${device.displayName()} —$stateLabel"
                 setOnClickListener {
                     if (state == BluetoothProfile.STATE_CONNECTED) {
                         hid.disconnect(device)
@@ -273,7 +355,7 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
 
     private fun updateToggleButtonUi(btn: Button?, label: String, enabled: Boolean) {
         btn ?: return
-        btn.text = "$label: ${if (enabled) "ON" else "OFF"}"
+        btn.text = "$label:${if (enabled) "ON" else "OFF"}"
         btn.alpha = if (enabled) 1.0f else 0.55f
     }
 
@@ -286,6 +368,24 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
         btnSpeedSetting?.text = "Speed: ${speedOptions[speedIndex].label}"
         btnTypoRateSetting?.text = "Typo Rate: ${typoRateOptions[typoRateIndex]}%"
         btnWordRateSetting?.text = "Word Rate: ${wordRateOptions[wordRateIndex]}%"
+
+        btnAutoAdjust?.text = if (autoModeEnabled) "AUTO: ON (Dynamic)" else "AUTO: OFF"
+        btnAutoAdjust?.alpha = if (autoModeEnabled) 1.0f else 0.7f
+
+        val allowManual = !autoModeEnabled
+        val manualAlpha = if (allowManual) 1.0f else 0.65f
+        listOf(
+            btnToggleTypos,
+            btnToggleWords,
+            btnTogglePauses,
+            btnToggleFlow,
+            btnSpeedSetting,
+            btnTypoRateSetting,
+            btnWordRateSetting
+        ).forEach { btn ->
+            btn?.isEnabled = allowManual
+            if (!allowManual) btn?.alpha = manualAlpha
+        }
     }
 
     private fun resolveKeyboardLinearLayout(): LinearLayout? {
@@ -322,6 +422,7 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
         val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val row3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val row4 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val row5 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
 
         val leftLp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
             marginEnd = pad
@@ -395,6 +496,26 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
             }
         }
 
+        btnAutoAdjust = Button(this).apply {
+            setOnClickListener {
+                autoModeEnabled = !autoModeEnabled
+                saveSettings()
+                if (autoModeEnabled) {
+                    applyAutoProfile()
+                    startAutoLoop()
+                    if (hid.isTypingRunning() && !hid.isTypingPaused()) {
+                        val s = speedOptions[speedIndex]
+                        hid.updateAutoSpeedRange(s.minDelayMs, s.maxDelayMs)
+                    }
+                    Toast.makeText(this@MainActivity, "Auto human mode ON", Toast.LENGTH_SHORT).show()
+                } else {
+                    stopAutoLoop()
+                    refreshControlButtonsUi()
+                    Toast.makeText(this@MainActivity, "Auto mode OFF (Manual)", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
         row1.addView(btnToggleTypos, leftLp)
         row1.addView(btnToggleWords, rightLp)
         row2.addView(btnTogglePauses, leftLp)
@@ -402,11 +523,13 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
         row3.addView(btnTypoRateSetting, leftLp)
         row3.addView(btnWordRateSetting, rightLp)
         row4.addView(btnSpeedSetting, fullLp)
+        row5.addView(btnAutoAdjust, fullLp)
 
         wrapper.addView(row1, rowLp)
         wrapper.addView(row2, topRowLp)
         wrapper.addView(row3, topRowLp)
         wrapper.addView(row4, topRowLp)
+        wrapper.addView(row5, topRowLp)
 
         refreshControlButtonsUi()
 
@@ -430,10 +553,11 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
 
         hid.typingProgressListener = object : HidController.TypingProgressListener {
             override fun onTypingProgress(sent: Int, total: Int, isRunning: Boolean, isPaused: Boolean) {
+                val modeTag = if (autoModeEnabled) " [AUTO]" else ""
                 val statusText = when {
-                    !isRunning -> "Idle ($sent/$total)"
-                    isPaused -> "Paused ($sent/$total)"
-                    else -> "Human typing... ($sent/$total)"
+                    !isRunning -> "Idle ($sent/$total)$modeTag"
+                    isPaused -> "Paused ($sent/$total)$modeTag"
+                    else -> "Human typing... ($sent/$total)$modeTag"
                 }
                 tvTypingStatus?.text = statusText
                 btnStopTyping?.isEnabled = isRunning
@@ -459,6 +583,10 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
                 Toast.makeText(this, "Paste or type text first", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
+            if (autoModeEnabled) {
+                applyAutoProfile()
+                startAutoLoop()
+            }
             val selectedSpeed = speedOptions[speedIndex]
             hid.startHumanTyping(
                 text = textToType,
@@ -470,7 +598,8 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
                 enableCharTypos = charTyposEnabled,
                 enableWordTypos = wordTyposEnabled,
                 enableHumanPauses = humanPausesEnabled,
-                enableRealismFlow = realismFlowEnabled
+                enableRealismFlow = realismFlowEnabled,
+                enableAutoSpeed = autoModeEnabled
             )
         }
 
@@ -519,6 +648,7 @@ class MainActivity : AppCompatActivity(), HidController.Listener {
     }
 
     override fun onDestroy() {
+        stopAutoLoop()
         hid.stopTyping()
         hid.stop()
         super.onDestroy()

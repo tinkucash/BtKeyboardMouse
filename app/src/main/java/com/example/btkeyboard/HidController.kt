@@ -140,18 +140,29 @@ class HidController(context: Context, private val listener: Listener) {
 
     fun connect(device: BluetoothDevice) {
         val h = hid
-        if (h == null || !registered) { fail(MSG_REGISTER_FAILED); return }
+        if (h == null || !registered) {
+            Log.w(TAG, "connect skipped: hid=${h != null}, registered=$registered")
+            fail(MSG_REGISTER_FAILED)
+            return
+        }
         try {
             host?.let { if (it.address != device.address) h.disconnect(it) }
             states[device.address] = BluetoothProfile.STATE_CONNECTING
             publish()
-            if (!h.connect(device)) {
+            val accepted = h.connect(device)
+            Log.d(TAG, "h.connect(${device.address}) -> $accepted")
+            if (!accepted) {
                 states[device.address] = BluetoothProfile.STATE_DISCONNECTED
-                emit(Status.ERROR, "Connect request was rejected. Make sure Bluetooth is on at the PC and the devices are paired. Tap to retry.")
+                emit(Status.ERROR, "Connect request rejected (state=0). Re-pair PC/phone or toggle BT.")
                 listener.onDevicesChanged()
             }
         } catch (e: SecurityException) {
             fail("Bluetooth permission denied. Tap to grant it.")
+        } catch (e: Exception) {
+            Log.w(TAG, "connect failed", e)
+            states[device.address] = BluetoothProfile.STATE_DISCONNECTED
+            emit(Status.ERROR, "Connect error: ${e.message}")
+            listener.onDevicesChanged()
         }
     }
 
@@ -186,7 +197,10 @@ class HidController(context: Context, private val listener: Listener) {
     }
 
     private val registerTimeout = Runnable {
-        if (!registered) fail(MSG_REGISTER_FAILED)
+        if (!registered) {
+            proxyRequested = false
+            fail(MSG_REGISTER_FAILED)
+        }
     }
 
     private fun registerApp(h: BluetoothHidDevice) {
@@ -201,13 +215,19 @@ class HidController(context: Context, private val listener: Listener) {
         val ok = try {
             h.registerApp(sdp, null, null, ContextCompat.getMainExecutor(appContext), callback)
         } catch (e: SecurityException) {
+            proxyRequested = false
             fail("Bluetooth permission denied. Tap to grant it.")
             return
         } catch (e: Exception) {
+            proxyRequested = false
             fail("HID registration error: ${e.message}")
             return
         }
-        if (!ok) { fail(MSG_REGISTER_FAILED); return }
+        if (!ok) {
+            proxyRequested = false
+            fail(MSG_REGISTER_FAILED)
+            return
+        }
         mainHandler.postDelayed(registerTimeout, REGISTER_TIMEOUT_MS)
     }
 
@@ -245,13 +265,16 @@ class HidController(context: Context, private val listener: Listener) {
 
     private fun fail(message: String) {
         registered = false
+        proxyRequested = false
         emit(Status.ERROR, message)
     }
 
     private val callback = object : BluetoothHidDevice.Callback() {
 
         override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, registered: Boolean) {
+            Log.d(TAG, "onAppStatusChanged registered=$registered plugged=${pluggedDevice?.address}")
             this@HidController.registered = registered
+            proxyRequested = false
             mainHandler.removeCallbacks(registerTimeout)
             if (registered) {
                 syncConnected()
@@ -264,6 +287,7 @@ class HidController(context: Context, private val listener: Listener) {
 
         override fun onConnectionStateChanged(device: BluetoothDevice?, state: Int) {
             val d = device ?: return
+            Log.d(TAG, "onConnectionStateChanged device=${d.address} state=$state")
             states[d.address] = state
             when (state) {
                 BluetoothProfile.STATE_CONNECTED -> host = d
@@ -308,6 +332,7 @@ class HidController(context: Context, private val listener: Listener) {
 
         override fun onVirtualCableUnplug(device: BluetoothDevice?) {
             val d = device ?: return
+            Log.d(TAG, "onVirtualCableUnplug device=${d.address}")
             states[d.address] = BluetoothProfile.STATE_DISCONNECTED
             if (host?.address == d.address) {
                 host = null
@@ -351,7 +376,8 @@ class HidController(context: Context, private val listener: Listener) {
         r[0] = modifiers.toByte()
         r[2] = usage.toByte()
         try {
-            hid?.sendReport(d, HidDescriptor.REPORT_ID_KEYBOARD, r)
+            val ok = hid?.sendReport(d, HidDescriptor.REPORT_ID_KEYBOARD, r) ?: false
+            if (!ok) Log.w(TAG, "sendReport(KB) returned false for ${d.address}")
         } catch (e: Exception) {
             Log.w(TAG, "sendKeyboard failed", e)
         }
@@ -416,7 +442,8 @@ class HidController(context: Context, private val listener: Listener) {
     private fun sendMouse(d: BluetoothDevice, b: Int, x: Int, y: Int, wheel: Int) {
         val r = byteArrayOf(b.toByte(), x.toByte(), y.toByte(), wheel.toByte())
         try {
-            hid?.sendReport(d, HidDescriptor.REPORT_ID_MOUSE, r)
+            val ok = hid?.sendReport(d, HidDescriptor.REPORT_ID_MOUSE, r) ?: false
+            if (!ok) Log.w(TAG, "sendReport(MOUSE) returned false for ${d.address}")
         } catch (e: Exception) {
             Log.w(TAG, "sendMouse failed", e)
         }
@@ -481,6 +508,8 @@ class HidController(context: Context, private val listener: Listener) {
     ) {
         if (text.isEmpty()) return
         stopTyping()
+        typingStopRequested = false
+        typingPaused = false
 
         liveMinDelayMs = minDelayMs.coerceAtLeast(100L)
         liveMaxDelayMs = maxDelayMs.coerceAtLeast(liveMinDelayMs)
@@ -604,8 +633,6 @@ class HidController(context: Context, private val listener: Listener) {
 
         sendHandler.post {
             if (isCancelled()) return@post
-            typingStopRequested = false
-            typingPaused = false
             typingActive = true
 
             val total = text.length

@@ -1,845 +1,656 @@
 package com.example.btkeyboard
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothHidDevice
-import android.bluetooth.BluetoothHidDeviceAppSdpSettings
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
 import android.os.Handler
-import android.os.HandlerThread
 import android.os.Looper
-import android.util.Log
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
+import com.google.android.material.tabs.TabLayout
+import java.util.Random
 
 @SuppressLint("MissingPermission")
-fun BluetoothDevice.displayName(): String =
-    try {
-        name?.takeIf { it.isNotBlank() } ?: address
-    } catch (e: SecurityException) {
-        address
+class MainActivity : AppCompatActivity(), HidController.Listener {
+
+    private data class SpeedOption(
+        val label: String,
+        val minDelayMs: Long,
+        val maxDelayMs: Long
+    )
+
+    private lateinit var hid: HidController
+    private var btAdapter: BluetoothAdapter? = null
+
+    private var statusBanner: TextView? = null
+    private var panelDevices: ViewGroup? = null
+    private var panelKeyboard: View? = null
+    private var panelTouchpad: View? = null
+    private var devicesContainer: LinearLayout? = null
+    private var etHumanText: EditText? = null
+    private var tvTypingStatus: TextView? = null
+    private var btnStartHumanType: View? = null
+    private var btnPauseTyping: View? = null
+    private var btnStopTyping: View? = null
+
+    private var btnToggleTypos: Button? = null
+    private var btnToggleWords: Button? = null
+    private var btnTogglePauses: Button? = null
+    private var btnToggleFlow: Button? = null
+    private var btnSpeedSetting: Button? = null
+    private var btnTypoRateSetting: Button? = null
+    private var btnWordRateSetting: Button? = null
+    private var btnAutoAdjust: Button? = null
+
+    private var lastStatus: HidController.Status = HidController.Status.REGISTERING
+    private var lastStatusMessage: String = "Registering HID..."
+
+    private val speedOptions = listOf(
+        SpeedOption("12-20 WPM", 500L, 1100L),
+        SpeedOption("8-14 WPM", 780L, 1550L),
+        SpeedOption("18-26 WPM", 340L, 760L),
+        SpeedOption("25-35 WPM", 240L, 520L)
+    )
+    private val typoRateOptions = listOf(0, 3, 6, 10)
+    private val wordRateOptions = listOf(0, 7, 14, 22)
+
+    private var charTyposEnabled = true
+    private var wordTyposEnabled = true
+    private var humanPausesEnabled = true
+    private var realismFlowEnabled = true
+    private var autoModeEnabled = false
+    private var speedIndex = 0
+    private var typoRateIndex = 1
+    private var wordRateIndex = 1
+
+    private val autoHandler = Handler(Looper.getMainLooper())
+    private var autoAdjustRunnable: Runnable? = null
+
+    private val prefs by lazy {
+        getSharedPreferences("human_typing_prefs", Context.MODE_PRIVATE)
     }
 
-/**
- * Wraps BluetoothHidDevice: registration, connection management and report sending.
- *
- * Threading: all public connection methods and Listener callbacks run on the MAIN thread.
- * All HID reports are sent from one dedicated background thread so key order is preserved
- * and the UI is never blocked. Mouse movement is coalesced to avoid flooding the BT stack.
- */
-@SuppressLint("MissingPermission")
-class HidController(context: Context, private val listener: Listener) {
-
-    interface Listener {
-        fun onStatus(status: Status, message: String)
-        fun onDevicesChanged()
-    }
-
-    enum class Status { REGISTERING, DISCONNECTED, CONNECTING, CONNECTED, ERROR }
-
-    companion object {
-        private const val TAG = "HidController"
-        private const val REGISTER_TIMEOUT_MS = 8000L
-        const val BUTTON_LEFT = 1
-        const val BUTTON_RIGHT = 2
-        const val BUTTON_MIDDLE = 4
-
-        private const val MSG_UNSUPPORTED =
-            "This phone's Bluetooth stack does not expose the HID Device profile. " +
-                "Some MIUI / OEM builds disable it. Tap to retry."
-        private const val MSG_REGISTER_FAILED =
-            "Could not register as a Bluetooth keyboard/mouse. Try: turn Bluetooth off and on, " +
-                "close other HID apps, allow 'Nearby devices' permission, set this app to " +
-                "'No restrictions' in battery settings (MIUI), or reboot. Tap to retry."
-    }
-
-    private val appContext = context.applicationContext
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val sendThread = HandlerThread("hid-sender").apply { start() }
-    private val sendHandler = Handler(sendThread.looper)
-
-    private var adapter: BluetoothAdapter? = null
-    @Volatile private var hid: BluetoothHidDevice? = null
-    @Volatile private var host: BluetoothDevice? = null
-    @Volatile private var registered = false
-    private var proxyRequested = false
-    private val states = HashMap<String, Int>()
-
-    // Mouse state (only touched on the send thread, except the atomics)
-    private val pendX = AtomicInteger()
-    private val pendY = AtomicInteger()
-    private val pendWheel = AtomicInteger()
-    private val flushQueued = AtomicBoolean(false)
-    private var buttons = 0
-
-    val isConnected: Boolean get() = host != null
-    val needsStart: Boolean get() = hid == null && !proxyRequested
-
-    fun stateOf(device: BluetoothDevice): Int =
-        states[device.address] ?: BluetoothProfile.STATE_DISCONNECTED
-
-    // ------------------------------------------------------------------ lifecycle
-
-    fun start() {
-        if (hid != null && registered) {
-            syncConnected()
-            publish()
-            return
-        }
-        if (proxyRequested) return
-
-        val bt = appContext.getSystemService(BluetoothManager::class.java)?.adapter
-        adapter = bt
-        if (bt == null) { fail("This device has no Bluetooth adapter."); return }
-        if (!bt.isEnabled) { fail("Bluetooth is turned off. Turn it on, then tap here to retry."); return }
-
-        emit(Status.REGISTERING, "Registering HID...")
-
-        val existing = hid
-        if (existing != null) { registerApp(existing); return }
-
-        proxyRequested = true
-        val ok = try {
-            bt.getProfileProxy(appContext, proxyListener, BluetoothProfile.HID_DEVICE)
-        } catch (e: SecurityException) {
-            proxyRequested = false
-            fail("Bluetooth permission denied. Tap to grant it.")
-            return
-        } catch (e: Exception) {
-            proxyRequested = false
-            fail("Bluetooth error: ${e.message}")
-            return
-        }
-        if (!ok) {
-            proxyRequested = false
-            fail(MSG_UNSUPPORTED)
+    private val requestBtPermissions = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val allGranted = grants.values.all { it }
+        if (allGranted) {
+            hid.start()
+        } else {
+            Toast.makeText(
+                this,
+                "Bluetooth permissions are required for HID Keyboard/Mouse",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
-    /** Releases the HID registration and starts again. */
-    fun restart() {
-        release()
-        start()
-    }
-
-    /** Call from Activity.onDestroy. The controller can't be reused afterwards. */
-    fun stop() {
-        release()
-        sendThread.quitSafely()
-    }
-
-    private fun release() {
-        mainHandler.removeCallbacks(registerTimeout)
-        val h = hid
-        if (h != null) {
-            try { if (registered) h.unregisterApp() } catch (e: Exception) { Log.w(TAG, "unregister", e) }
-            try { adapter?.closeProfileProxy(BluetoothProfile.HID_DEVICE, h) } catch (e: Exception) { Log.w(TAG, "closeProxy", e) }
-        }
-        hid = null
-        registered = false
-        host = null
-        proxyRequested = false
-        states.clear()
-        resetOutput()
-        listener.onDevicesChanged()
-    }
-
-    // ------------------------------------------------------------------ connection
-
-    fun connect(device: BluetoothDevice) {
-        val h = hid
-        if (h == null || !registered) { fail(MSG_REGISTER_FAILED); return }
-        try {
-            host?.let { if (it.address != device.address) h.disconnect(it) }
-            states[device.address] = BluetoothProfile.STATE_CONNECTING
-            publish()
-            if (!h.connect(device)) {
-                states[device.address] = BluetoothProfile.STATE_DISCONNECTED
-                emit(Status.ERROR, "Connect request was rejected. Make sure Bluetooth is on at the PC and the devices are paired. Tap to retry.")
-                listener.onDevicesChanged()
-            }
-        } catch (e: SecurityException) {
-            fail("Bluetooth permission denied. Tap to grant it.")
-        }
-    }
-
-    fun disconnect(device: BluetoothDevice) {
-        try { hid?.disconnect(device) } catch (e: SecurityException) { fail("Bluetooth permission denied.") }
-    }
-
-    private val proxyListener = object : BluetoothProfile.ServiceListener {
-        override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
-            if (profile != BluetoothProfile.HID_DEVICE) return
-            mainHandler.post {
-                proxyRequested = false
-                val h = proxy as BluetoothHidDevice
-                hid = h
-                registerApp(h)
-            }
-        }
-
-        override fun onServiceDisconnected(profile: Int) {
-            if (profile != BluetoothProfile.HID_DEVICE) return
-            mainHandler.post {
-                hid = null
-                registered = false
-                host = null
-                proxyRequested = false
-                states.clear()
-                resetOutput()
-                fail("Bluetooth service disconnected. Tap to retry.")
-                listener.onDevicesChanged()
-            }
-        }
-    }
-
-    private val registerTimeout = Runnable {
-        if (!registered) fail(MSG_REGISTER_FAILED)
-    }
-
-    private fun registerApp(h: BluetoothHidDevice) {
-        val sdp = BluetoothHidDeviceAppSdpSettings(
-            "BT Keyboard & Mouse",
-            "Phone as keyboard and mouse",
-            "Android",
-            BluetoothHidDevice.SUBCLASS1_COMBO,
-            HidDescriptor.REPORT
-        )
-        mainHandler.removeCallbacks(registerTimeout)
-        val ok = try {
-            h.registerApp(sdp, null, null, ContextCompat.getMainExecutor(appContext), callback)
-        } catch (e: SecurityException) {
-            fail("Bluetooth permission denied. Tap to grant it.")
-            return
-        } catch (e: Exception) {
-            fail("HID registration error: ${e.message}")
-            return
-        }
-        if (!ok) { fail(MSG_REGISTER_FAILED); return }
-        mainHandler.postDelayed(registerTimeout, REGISTER_TIMEOUT_MS)
-    }
-
-    private fun syncConnected() {
-        val currentConnected = try { hid?.connectedDevices.orEmpty() } catch (_: Exception) { emptyList() }
-        states.entries.removeAll { (_, st) -> st == BluetoothProfile.STATE_CONNECTED }
-        for (dev in currentConnected) {
-            states[dev.address] = BluetoothProfile.STATE_CONNECTED
-        }
-        host = when {
-            host != null && currentConnected.any { it.address == host?.address } -> host
-            currentConnected.isNotEmpty() -> currentConnected.first()
-            else -> null
-        }
-    }
-
-    private fun publish() {
-        val connected = host ?: try { hid?.connectedDevices?.firstOrNull() } catch (_: Exception) { null }
-        if (connected != null && host == null) {
-            host = connected
-            states[connected.address] = BluetoothProfile.STATE_CONNECTED
-        }
-        val s = states.values
-        when {
-            connected != null -> emit(Status.CONNECTED, "Connected to ${connected.displayName()}")
-            s.any { it == BluetoothProfile.STATE_CONNECTING } -> emit(Status.CONNECTING, "Connecting...")
-            s.any { it == BluetoothProfile.STATE_DISCONNECTING } -> emit(Status.CONNECTING, "Disconnecting...")
-            registered -> emit(Status.DISCONNECTED, "Disconnected")
-            else -> emit(Status.REGISTERING, "Registering HID...")
-        }
-        listener.onDevicesChanged()
-    }
-
-    private fun emit(status: Status, message: String) = listener.onStatus(status, message)
-
-    private fun fail(message: String) {
-        registered = false
-        emit(Status.ERROR, message)
-    }
-
-    // ------------------------------------------------------------------ HID callback
-
-    private val callback = object : BluetoothHidDevice.Callback() {
-
-        override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, registered: Boolean) {
-            this@HidController.registered = registered
-            mainHandler.removeCallbacks(registerTimeout)
-            if (registered) {
-                syncConnected()
-                publish()
-            } else {
-                host = null
-                fail(MSG_REGISTER_FAILED)
-            }
-        }
-
-        override fun onConnectionStateChanged(device: BluetoothDevice?, state: Int) {
-            val d = device ?: return
-            states[d.address] = state
-            when (state) {
-                BluetoothProfile.STATE_CONNECTED -> host = d
-                BluetoothProfile.STATE_DISCONNECTED -> {
-                    if (host?.address == d.address) {
-                        host = null
-                        resetOutput()
-                    }
-                    syncConnected()
-                }
-            }
-            publish()
-        }
-
-        override fun onGetReport(device: BluetoothDevice?, type: Byte, id: Byte, bufferSize: Int) {
-            val d = device ?: return
-            val reply: ByteArray? = when (id.toInt()) {
-                HidDescriptor.REPORT_ID_KEYBOARD ->
-                    if (type == BluetoothHidDevice.REPORT_TYPE_OUTPUT) ByteArray(1) else ByteArray(8)
-                HidDescriptor.REPORT_ID_MOUSE -> ByteArray(4)
-                else -> null
-            }
-            try {
-                if (reply != null) hid?.replyReport(d, type, id, reply)
-                else hid?.reportError(d, BluetoothHidDevice.ERROR_RSP_UNSUPPORTED_REQ)
-            } catch (e: Exception) {
-                Log.w(TAG, "onGetReport reply failed", e)
-            }
-        }
-
-        override fun onSetReport(device: BluetoothDevice?, type: Byte, id: Byte, data: ByteArray?) {
-            Log.d(TAG, "onSetReport id=$id len=${data?.size}")
-        }
-
-        override fun onSetProtocol(device: BluetoothDevice?, protocol: Byte) {
-            Log.d(TAG, "onSetProtocol $protocol")
-        }
-
-        override fun onInterruptData(device: BluetoothDevice?, reportId: Byte, data: ByteArray?) {
-            Log.d(TAG, "onInterruptData id=$reportId len=${data?.size}")
-        }
-
-        override fun onVirtualCableUnplug(device: BluetoothDevice?) {
-            val d = device ?: return
-            states[d.address] = BluetoothProfile.STATE_DISCONNECTED
-            if (host?.address == d.address) {
-                host = null
-                resetOutput()
-            }
-            syncConnected()
-            publish()
-        }
-    }
-
-    // ------------------------------------------------------------------ keyboard
-
-    fun pressKey(modifiers: Int, usage: Int) {
-        sendHandler.post {
-            val d = host ?: return@post
-            sendKeyboard(d, modifiers, usage)
-            sendKeyboard(d, 0, 0)
-        }
-    }
-
-    fun typeText(text: CharSequence, extraModifiers: Int) {
-        val s = text.toString()
-        sendHandler.post {
-            val d = host ?: return@post
-            for (ch in s) {
-                val key = AsciiToHid.lookup(ch) ?: continue
-                sendKeyboard(d, extraModifiers or key.modifier, key.usage)
-                sendKeyboard(d, 0, 0)
-            }
-        }
-    }
-
-    fun tapModifier(mask: Int) {
-        sendHandler.post {
-            val d = host ?: return@post
-            sendKeyboard(d, mask, 0)
-            sendKeyboard(d, 0, 0)
-        }
-    }
-
-    private fun sendKeyboard(d: BluetoothDevice, modifiers: Int, usage: Int) {
-        val r = ByteArray(8)
-        r[0] = modifiers.toByte()
-        r[2] = usage.toByte()
-        try {
-            hid?.sendReport(d, HidDescriptor.REPORT_ID_KEYBOARD, r)
-        } catch (e: Exception) {
-            Log.w(TAG, "sendKeyboard failed", e)
-        }
-    }
-
-    // ------------------------------------------------------------------ mouse
-
-    fun mouseMove(dx: Int, dy: Int) {
-        if (dx == 0 && dy == 0) return
-        pendX.addAndGet(dx)
-        pendY.addAndGet(dy)
-        queueFlush()
-    }
-
-    fun mouseScroll(ticks: Int) {
-        if (ticks == 0) return
-        pendWheel.addAndGet(ticks)
-        queueFlush()
-    }
-
-    fun mouseButtonDown(mask: Int) {
-        sendHandler.post { applyButtons(buttons or mask) }
-    }
-
-    fun mouseButtonUp(mask: Int) {
-        sendHandler.post { applyButtons(buttons and mask.inv()) }
-    }
-
-    fun mouseClick(mask: Int) {
-        sendHandler.post { applyButtons(buttons or mask) }
-        sendHandler.postDelayed({ applyButtons(buttons and mask.inv()) }, 20)
-    }
-
-    private fun applyButtons(newButtons: Int) {
-        flushMouse()
-        buttons = newButtons
-        val d = host ?: return
-        sendMouse(d, buttons, 0, 0, 0)
-    }
-
-    private val flushRunnable = Runnable {
-        flushQueued.set(false)
-        flushMouse()
-    }
-
-    private fun queueFlush() {
-        if (flushQueued.compareAndSet(false, true)) sendHandler.post(flushRunnable)
-    }
-
-    private fun flushMouse() {
-        var x = pendX.getAndSet(0)
-        var y = pendY.getAndSet(0)
-        var w = pendWheel.getAndSet(0)
-        val d = host ?: return
-        while (x != 0 || y != 0 || w != 0) {
-            val cx = x.coerceIn(-127, 127)
-            val cy = y.coerceIn(-127, 127)
-            val cw = w.coerceIn(-127, 127)
-            sendMouse(d, buttons, cx, cy, cw)
-            x -= cx; y -= cy; w -= cw
-        }
-    }
-
-    private fun sendMouse(d: BluetoothDevice, b: Int, x: Int, y: Int, wheel: Int) {
-        val r = byteArrayOf(b.toByte(), x.toByte(), y.toByte(), wheel.toByte())
-        try {
-            hid?.sendReport(d, HidDescriptor.REPORT_ID_MOUSE, r)
-        } catch (e: Exception) {
-            Log.w(TAG, "sendMouse failed", e)
-        }
-    }
-
-    private fun resetOutput() {
-        pendX.set(0); pendY.set(0); pendWheel.set(0)
-        sendHandler.post { buttons = 0 }
-    }
-
-    // ------------------------------------------------------------------ human typing
-
-    @Volatile private var typingActive = false
-    @Volatile private var typingPaused = false
-    @Volatile private var typingStopRequested = false
-
-    interface TypingProgressListener {
-        fun onTypingProgress(sent: Int, total: Int, isRunning: Boolean, isPaused: Boolean)
-        fun onTypingFinished(stoppedByUser: Boolean)
-    }
-
-    var typingProgressListener: TypingProgressListener? = null
-
-    fun isTypingRunning(): Boolean = typingActive
-    fun isTypingPaused(): Boolean = typingPaused
-
-    fun pauseOrResumeTyping() {
-        if (!typingActive) return
-        typingPaused = !typingPaused
-        val d = host
-        if (typingPaused && d != null) {
-            sendKeyboard(d, 0, 0)
-        }
-    }
-
-    fun stopTyping() {
-        typingStopRequested = true
-        typingPaused = false
-        val d = host
-        if (d != null) {
-            sendHandler.post { sendKeyboard(d, 0, 0) }
-        }
-    }
-
-    /**
-     * 12-20 WPM human-like typing with toggleable character typos, word typos,
-     * human pauses, and real-human realism (delayed typo catch, shift hesitation,
-     * word-start hesitation, fatigue drift, and sentence thinking pauses).
-     */
-    fun startHumanTyping(
-        text: String,
-        extraModifiers: Int = 0,
-        minDelayMs: Long = 500L,
-        maxDelayMs: Long = 1100L,
-        typoChancePercent: Int = 3,
-        wordTypoChancePercent: Int = 7,
-        enableCharTypos: Boolean = true,
-        enableWordTypos: Boolean = true,
-        enableHumanPauses: Boolean = true,
-        enableRealismFlow: Boolean = true
+    private val enableBtLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
     ) {
-        if (text.isEmpty()) return
-        stopTyping()
+        if (btAdapter?.isEnabled == true) {
+            ensurePermissionsAndStart()
+        }
+    }
 
-        val rng = java.util.Random()
-        val charTypoMap = mapOf(
-            'a' to 's', 's' to 'd', 'd' to 'f', 'f' to 'g', 'e' to 'r', 'r' to 't',
-            't' to 'y', 'i' to 'o', 'o' to 'p', 'n' to 'm', 'm' to 'n', 'h' to 'j',
-            'k' to 'l', 'c' to 'v', 'v' to 'b', 'u' to 'i', 'l' to 'k'
-        )
-        val commonWrongWords = mapOf(
-            "the" to "teh",
-            "and" to "adn",
-            "with" to "wiht",
-            "that" to "taht",
-            "this" to "tihs",
-            "from" to "form",
-            "have" to "hvae",
-            "which" to "whcih",
-            "would" to "woudl",
-            "there" to "tehre",
-            "because" to "becuase",
-            "people" to "poeple"
-        )
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
 
-        var paceFactor = 1.0
-        var charsSincePaceShift = 0
-        var fatigueFactor = 1.0
+        loadSavedSettings()
 
-        fun updatePace() {
-            charsSincePaceShift++
-            if (enableRealismFlow) {
-                fatigueFactor = (1.0 + (charsSincePaceShift.coerceAtMost(250) * 0.0005)).coerceAtMost(1.12)
+        btAdapter = getSystemService(BluetoothManager::class.java)?.adapter
+        statusBanner = findViewById(R.id.statusBanner)
+        panelDevices = findViewById(R.id.panelDevices)
+        panelKeyboard = findViewById(R.id.panelKeyboard)
+        panelTouchpad = findViewById(R.id.panelTouchpad)
+
+        statusBanner?.setOnClickListener {
+            if (btAdapter?.isEnabled != true) {
+                enableBtLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+            } else if (hid.needsStart || lastStatus == HidController.Status.ERROR) {
+                hid.restart()
             } else {
-                fatigueFactor = 1.0
+                hid.start()
             }
-            if (charsSincePaceShift >= 18 + rng.nextInt(15)) {
-                charsSincePaceShift = 0
-                paceFactor = if (enableHumanPauses) {
-                    0.85 + (rng.nextDouble() * 0.35)
+        }
+
+        hid = HidController(this, this)
+
+        setupTabs()
+        setupDevicesPanel()
+        setupHumanTyping()
+
+        if (autoModeEnabled) {
+            startAutoLoop()
+        }
+
+        if (btAdapter != null && btAdapter?.isEnabled != true) {
+            enableBtLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+        } else {
+            ensurePermissionsAndStart()
+        }
+    }
+
+    private fun loadSavedSettings() {
+        charTyposEnabled = prefs.getBoolean("char_typos", true)
+        wordTyposEnabled = prefs.getBoolean("word_typos", true)
+        humanPausesEnabled = prefs.getBoolean("human_pauses", true)
+        realismFlowEnabled = prefs.getBoolean("realism_flow", true)
+        autoModeEnabled = prefs.getBoolean("auto_mode", false)
+        speedIndex = prefs.getInt("speed_idx", 0).coerceIn(0, speedOptions.lastIndex)
+        typoRateIndex = prefs.getInt("typo_rate_idx", 1).coerceIn(0, typoRateOptions.lastIndex)
+        wordRateIndex = prefs.getInt("word_rate_idx", 1).coerceIn(0, wordRateOptions.lastIndex)
+    }
+
+    private fun saveSettings() {
+        prefs.edit()
+            .putBoolean("char_typos", charTyposEnabled)
+            .putBoolean("word_typos", wordTyposEnabled)
+            .putBoolean("human_pauses", humanPausesEnabled)
+            .putBoolean("realism_flow", realismFlowEnabled)
+            .putBoolean("auto_mode", autoModeEnabled)
+            .putInt("speed_idx", speedIndex)
+            .putInt("typo_rate_idx", typoRateIndex)
+            .putInt("word_rate_idx", wordRateIndex)
+            .apply()
+    }
+
+    private fun applyAutoProfile(rng: Random = Random()) {
+        when (rng.nextInt(4)) {
+            0 -> { // Slow / thinking
+                speedIndex = 1 // 8-14 WPM
+                typoRateIndex = 1 // 3%
+                wordRateIndex = 0 // 0%
+                charTyposEnabled = true
+                wordTyposEnabled = false
+                humanPausesEnabled = true
+                realismFlowEnabled = true
+            }
+            1 -> { // Steady human
+                speedIndex = 0 // 12-20 WPM
+                typoRateIndex = 1 // 3%
+                wordRateIndex = 1 // 7%
+                charTyposEnabled = true
+                wordTyposEnabled = true
+                humanPausesEnabled = true
+                realismFlowEnabled = true
+            }
+            2 -> { // Fast burst
+                speedIndex = 3 // 25-35 WPM
+                typoRateIndex = 2 // 6%
+                wordRateIndex = 2 // 14%
+                charTyposEnabled = true
+                wordTyposEnabled = true
+                humanPausesEnabled = true
+                realismFlowEnabled = true
+            }
+            else -> { // Slight fatigue / drift
+                speedIndex = 2 // 18-26 WPM
+                typoRateIndex = 1 // 3%
+                wordRateIndex = 1 // 7%
+                charTyposEnabled = true
+                wordTyposEnabled = true
+                humanPausesEnabled = true
+                realismFlowEnabled = true
+            }
+        }
+        saveSettings()
+        refreshControlButtonsUi()
+    }
+
+    private fun startAutoLoop() {
+        stopAutoLoop()
+        val rng = Random()
+        autoAdjustRunnable = object : Runnable {
+            override fun run() {
+                if (!autoModeEnabled) return
+                applyAutoProfile(rng)
+
+                if (hid.isTypingRunning() && !hid.isTypingPaused()) {
+                    val selectedSpeed = speedOptions[speedIndex]
+                    hid.updateAutoSpeedRange(selectedSpeed.minDelayMs, selectedSpeed.maxDelayMs)
+                }
+
+                val nextMs = 4500L + rng.nextInt(7500)
+                autoHandler.postDelayed(this, nextMs)
+            }
+        }
+        autoHandler.postDelayed(autoAdjustRunnable!!, 5000L)
+    }
+
+    private fun stopAutoLoop() {
+        autoAdjustRunnable?.let { autoHandler.removeCallbacks(it) }
+        autoAdjustRunnable = null
+    }
+
+    private fun ensurePermissionsAndStart() {
+        val needed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            arrayOf(
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+                Manifest.permission.BLUETOOTH_SCAN
+            )
+        } else {
+            arrayOf(
+                Manifest.permission.BLUETOOTH,
+                Manifest.permission.BLUETOOTH_ADMIN,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            )
+        }
+
+        val missing = needed.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+
+        if (missing.isEmpty()) {
+            hid.start()
+        } else {
+            requestBtPermissions.launch(missing.toTypedArray())
+        }
+    }
+
+    private fun setupTabs() {
+        val tabs = findViewById<TabLayout>(R.id.tabs)
+
+        if (tabs.tabCount == 0) {
+            tabs.addTab(tabs.newTab().setText("Devices"))
+            tabs.addTab(tabs.newTab().setText("Keyboard"))
+            tabs.addTab(tabs.newTab().setText("Touchpad"))
+        }
+
+        fun showTab(position: Int) {
+            panelDevices?.visibility = if (position == 0) View.VISIBLE else View.GONE
+            panelKeyboard?.visibility = if (position == 1) View.VISIBLE else View.GONE
+            panelTouchpad?.visibility = if (position == 2) View.VISIBLE else View.GONE
+            if (position == 0) {
+                refreshPairedDevicesList()
+            }
+        }
+
+        showTab(tabs.selectedTabPosition.coerceAtLeast(0))
+
+        tabs.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
+            override fun onTabSelected(tab: TabLayout.Tab?) {
+                showTab(tab?.position ?: 0)
+            }
+
+            override fun onTabUnselected(tab: TabLayout.Tab?) = Unit
+            override fun onTabReselected(tab: TabLayout.Tab?) {
+                showTab(tab?.position ?: 0)
+            }
+        })
+    }
+
+    private fun setupDevicesPanel() {
+        val hostGroup = panelDevices ?: return
+        if (devicesContainer != null) return
+        val listLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        hostGroup.addView(
+            listLayout,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        devicesContainer = listLayout
+        refreshPairedDevicesList()
+    }
+
+    private fun refreshPairedDevicesList() {
+        val container = devicesContainer ?: return
+        container.removeAllViews()
+
+        val paired: List<BluetoothDevice> = try {
+            btAdapter?.bondedDevices?.toList().orEmpty()
+        } catch (_: SecurityException) {
+            emptyList()
+        }
+
+        for (device in paired) {
+            val state = hid.stateOf(device)
+            val stateLabel = when (state) {
+                BluetoothProfile.STATE_CONNECTED -> "Connected (Tap to disconnect)"
+                BluetoothProfile.STATE_CONNECTING -> "Connecting..."
+                BluetoothProfile.STATE_DISCONNECTING -> "Disconnecting..."
+                else -> "Disconnected (Tap to connect)"
+            }
+            val btn = Button(this).apply {
+                text = "${device.displayName()} — $stateLabel"
+                setOnClickListener {
+                    if (state == BluetoothProfile.STATE_CONNECTED) {
+                        hid.disconnect(device)
+                    } else {
+                        hid.connect(device)
+                    }
+                }
+            }
+            container.addView(
+                btn,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = (6 * resources.displayMetrics.density).toInt()
+                }
+            )
+        }
+    }
+
+    private fun updateToggleButtonUi(btn: Button?, label: String, enabled: Boolean) {
+        btn ?: return
+        btn.text = "$label: ${if (enabled) "ON" else "OFF"}"
+        btn.alpha = if (enabled) 1.0f else 0.55f
+    }
+
+    private fun refreshControlButtonsUi() {
+        updateToggleButtonUi(btnToggleTypos, "Typos", charTyposEnabled)
+        updateToggleButtonUi(btnToggleWords, "Words", wordTyposEnabled)
+        updateToggleButtonUi(btnTogglePauses, "Pauses", humanPausesEnabled)
+        updateToggleButtonUi(btnToggleFlow, "Flow", realismFlowEnabled)
+
+        btnSpeedSetting?.text = "Speed: ${speedOptions[speedIndex].label}"
+        btnTypoRateSetting?.text = "Typo Rate: ${typoRateOptions[typoRateIndex]}%"
+        btnWordRateSetting?.text = "Word Rate: ${wordRateOptions[wordRateIndex]}%"
+
+        btnAutoAdjust?.text = if (autoModeEnabled) "AUTO: ON (Dynamic)" else "AUTO: OFF"
+        btnAutoAdjust?.alpha = if (autoModeEnabled) 1.0f else 0.7f
+
+        val allowManual = !autoModeEnabled
+        val manualAlpha = if (allowManual) 1.0f else 0.65f
+        listOf(
+            btnToggleTypos,
+            btnToggleWords,
+            btnTogglePauses,
+            btnToggleFlow,
+            btnSpeedSetting,
+            btnTypoRateSetting,
+            btnWordRateSetting
+        ).forEach { btn ->
+            btn?.isEnabled = allowManual
+            if (!allowManual) btn?.alpha = manualAlpha
+        }
+    }
+
+    private fun resolveKeyboardLinearLayout(): LinearLayout? {
+        val kbView = panelKeyboard ?: return null
+        if (kbView is ScrollView) {
+            return kbView.getChildAt(0) as? LinearLayout
+        }
+        return kbView as? LinearLayout
+    }
+
+    private fun setupBehaviorToggleButtons() {
+        val targetLinear = resolveKeyboardLinearLayout() ?: return
+        if (targetLinear.findViewWithTag<View>("human_controls_wrapper") != null) return
+
+        val pad = (6 * resources.displayMetrics.density).toInt()
+        val wrapper = LinearLayout(this).apply {
+            tag = "human_controls_wrapper"
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, pad, 0, pad)
+        }
+
+        val rowLp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+        val topRowLp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            topMargin = pad
+        }
+
+        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val row3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val row4 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val row5 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
+        val leftLp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = pad
+        }
+        val rightLp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        val fullLp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+
+        btnToggleTypos = Button(this).apply {
+            setOnClickListener {
+                charTyposEnabled = !charTyposEnabled
+                saveSettings()
+                refreshControlButtonsUi()
+                Toast.makeText(this@MainActivity, "Typos ${if (charTyposEnabled) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnToggleWords = Button(this).apply {
+            setOnClickListener {
+                wordTyposEnabled = !wordTyposEnabled
+                saveSettings()
+                refreshControlButtonsUi()
+                Toast.makeText(this@MainActivity, "Words ${if (wordTyposEnabled) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnTogglePauses = Button(this).apply {
+            setOnClickListener {
+                humanPausesEnabled = !humanPausesEnabled
+                saveSettings()
+                refreshControlButtonsUi()
+                Toast.makeText(this@MainActivity, "Pauses ${if (humanPausesEnabled) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnToggleFlow = Button(this).apply {
+            setOnClickListener {
+                realismFlowEnabled = !realismFlowEnabled
+                saveSettings()
+                refreshControlButtonsUi()
+                Toast.makeText(this@MainActivity, "Flow ${if (realismFlowEnabled) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnSpeedSetting = Button(this).apply {
+            setOnClickListener {
+                speedIndex = (speedIndex + 1) % speedOptions.size
+                saveSettings()
+                refreshControlButtonsUi()
+                Toast.makeText(this@MainActivity, "Speed: ${speedOptions[speedIndex].label}", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnTypoRateSetting = Button(this).apply {
+            setOnClickListener {
+                typoRateIndex = (typoRateIndex + 1) % typoRateOptions.size
+                saveSettings()
+                refreshControlButtonsUi()
+                Toast.makeText(this@MainActivity, "Typo rate: ${typoRateOptions[typoRateIndex]}%", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnWordRateSetting = Button(this).apply {
+            setOnClickListener {
+                wordRateIndex = (wordRateIndex + 1) % wordRateOptions.size
+                saveSettings()
+                refreshControlButtonsUi()
+                Toast.makeText(this@MainActivity, "Word typo rate: ${wordRateOptions[wordRateIndex]}%", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnAutoAdjust = Button(this).apply {
+            setOnClickListener {
+                autoModeEnabled = !autoModeEnabled
+                saveSettings()
+                if (autoModeEnabled) {
+                    applyAutoProfile()
+                    startAutoLoop()
+                    if (hid.isTypingRunning() && !hid.isTypingPaused()) {
+                        val s = speedOptions[speedIndex]
+                        hid.updateAutoSpeedRange(s.minDelayMs, s.maxDelayMs)
+                    }
+                    Toast.makeText(this@MainActivity, "Auto human mode ON", Toast.LENGTH_SHORT).show()
                 } else {
-                    0.95 + (rng.nextDouble() * 0.10)
+                    stopAutoLoop()
+                    refreshControlButtonsUi()
+                    Toast.makeText(this@MainActivity, "Auto mode OFF (Manual)", Toast.LENGTH_SHORT).show()
                 }
             }
         }
 
-        fun scaledDelay(baseMs: Long): Long =
-            (baseMs * paceFactor * fatigueFactor).toLong().coerceAtLeast(120L)
+        row1.addView(btnToggleTypos, leftLp)
+        row1.addView(btnToggleWords, rightLp)
+        row2.addView(btnTogglePauses, leftLp)
+        row2.addView(btnToggleFlow, rightLp)
+        row3.addView(btnTypoRateSetting, leftLp)
+        row3.addView(btnWordRateSetting, rightLp)
+        row4.addView(btnSpeedSetting, fullLp)
+        row5.addView(btnAutoAdjust, fullLp)
 
-        fun sleepInterruptible(durationMs: Long) {
-            var remaining = durationMs
-            while (remaining > 0L && !typingStopRequested) {
-                if (typingPaused) {
-                    Thread.sleep(100L)
-                    continue
+        wrapper.addView(row1, rowLp)
+        wrapper.addView(row2, topRowLp)
+        wrapper.addView(row3, topRowLp)
+        wrapper.addView(row4, topRowLp)
+        wrapper.addView(row5, topRowLp)
+
+        refreshControlButtonsUi()
+
+        targetLinear.addView(
+            wrapper,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        )
+    }
+
+    private fun setupHumanTyping() {
+        etHumanText = findViewById(R.id.etHumanText)
+        tvTypingStatus = findViewById(R.id.tvTypingStatus)
+        btnStartHumanType = findViewById(R.id.btnStartHumanType)
+        btnPauseTyping = findViewById(R.id.btnPauseTyping)
+        btnStopTyping = findViewById(R.id.btnStopTyping)
+
+        setupBehaviorToggleButtons()
+
+        btnStopTyping?.isEnabled = false
+        btnPauseTyping?.isEnabled = false
+
+        hid.typingProgressListener = object : HidController.TypingProgressListener {
+            override fun onTypingProgress(sent: Int, total: Int, isRunning: Boolean, isPaused: Boolean) {
+                val modeTag = if (autoModeEnabled) " [AUTO]" else ""
+                val statusText = when {
+                    !isRunning -> "Idle ($sent/$total)$modeTag"
+                    isPaused -> "Paused ($sent/$total)$modeTag"
+                    else -> "Human typing... ($sent/$total)$modeTag"
                 }
-                val step = minOf(50L, remaining)
-                Thread.sleep(step)
-                remaining -= step
+                tvTypingStatus?.text = statusText
+                btnStopTyping?.isEnabled = isRunning
+                btnPauseTyping?.isEnabled = isRunning
+            }
+
+            override fun onTypingFinished(stoppedByUser: Boolean) {
+                Toast.makeText(
+                    this@MainActivity,
+                    if (stoppedByUser) "Typing stopped" else "Typing finished",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }
 
-        fun sendCharNow(d: BluetoothDevice, ch: Char) {
-            val key = AsciiToHid.lookup(ch) ?: return
-            if (enableRealismFlow && (ch.isUpperCase() || key.modifier != 0)) {
-                sleepInterruptible((45 + rng.nextInt(85)).toLong())
+        btnStartHumanType?.setOnClickListener {
+            if (!hid.isConnected) {
+                Toast.makeText(this, "Connect device first", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
             }
-            sendKeyboard(d, extraModifiers or key.modifier, key.usage)
-            sendKeyboard(d, 0, 0)
+            val textToType = etHumanText?.text?.toString().orEmpty()
+            if (textToType.isEmpty()) {
+                Toast.makeText(this, "Paste or type text first", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            if (autoModeEnabled) {
+                applyAutoProfile()
+                startAutoLoop()
+            }
+            val selectedSpeed = speedOptions[speedIndex]
+            hid.startHumanTyping(
+                text = textToType,
+                extraModifiers = 0,
+                minDelayMs = selectedSpeed.minDelayMs,
+                maxDelayMs = selectedSpeed.maxDelayMs,
+                typoChancePercent = typoRateOptions[typoRateIndex],
+                wordTypoChancePercent = wordRateOptions[wordRateIndex],
+                enableCharTypos = charTyposEnabled,
+                enableWordTypos = wordTyposEnabled,
+                enableHumanPauses = humanPausesEnabled,
+                enableRealismFlow = realismFlowEnabled,
+                enableAutoSpeed = autoModeEnabled
+            )
         }
 
-        fun eraseChars(d: BluetoothDevice, count: Int) {
-            repeat(count) {
-                if (typingStopRequested) return
-                sendKeyboard(d, 0, HidKeys.BACKSPACE)
-                sendKeyboard(d, 0, 0)
-                sleepInterruptible(scaledDelay((180 + rng.nextInt(160)).toLong()))
-            }
+        btnPauseTyping?.setOnClickListener {
+            hid.pauseOrResumeTyping()
         }
 
-        fun makeWrongWord(word: String): String {
-            val lower = word.lowercase()
-            commonWrongWords[lower]?.let { mapped ->
-                return if (word.firstOrNull()?.isUpperCase() == true) {
-                    mapped.replaceFirstChar { it.uppercaseChar() }
-                } else {
-                    mapped
-                }
-            }
-            if (word.length >= 2) {
-                val chars = word.toCharArray()
-                val idx = rng.nextInt(chars.size)
-                val replacement = charTypoMap[chars[idx].lowercaseChar()] ?: 'x'
-                chars[idx] = if (chars[idx].isUpperCase()) replacement.uppercaseChar() else replacement
-                return String(chars)
-            }
-            return word + "x"
+        btnStopTyping?.setOnClickListener {
+            hid.stopTyping()
         }
+    }
 
-        val tokens = mutableListOf<Pair<String, Boolean>>()
-        val sb = StringBuilder()
-        var currentIsWord: Boolean? = null
-        for (ch in text) {
-            val isWordChar = ch.isLetterOrDigit()
-            if (currentIsWord == null) {
-                currentIsWord = isWordChar
-                sb.append(ch)
-            } else if (currentIsWord == isWordChar) {
-                sb.append(ch)
-            } else {
-                tokens.add(sb.toString() to currentIsWord)
-                sb.clear()
-                sb.append(ch)
-                currentIsWord = isWordChar
-            }
+    private fun applyBannerStyle(status: HidController.Status, message: String) {
+        lastStatus = status
+        lastStatusMessage = message
+        statusBanner?.text = message
+        val bgColor = when (status) {
+            HidController.Status.CONNECTED -> 0xFF1B5E20.toInt()
+            HidController.Status.CONNECTING, HidController.Status.REGISTERING -> 0xFF0D47A1.toInt()
+            HidController.Status.DISCONNECTED -> 0xFF455A64.toInt()
+            HidController.Status.ERROR -> 0xFFB71C1C.toInt()
         }
-        if (sb.isNotEmpty() && currentIsWord != null) {
-            tokens.add(sb.toString() to currentIsWord)
+        statusBanner?.setBackgroundColor(bgColor)
+    }
+
+    override fun onStatus(status: HidController.Status, message: String) {
+        applyBannerStyle(status, message)
+    }
+
+    override fun onDevicesChanged() {
+        val paired: Set<BluetoothDevice> = try {
+            btAdapter?.bondedDevices ?: emptySet()
+        } catch (_: SecurityException) {
+            emptySet()
         }
-
-        sendHandler.post {
-            typingStopRequested = false
-            typingPaused = false
-            typingActive = true
-
-            val total = text.length
-            var sent = 0
-            mainHandler.post {
-                typingProgressListener?.onTypingProgress(0, total, isRunning = true, isPaused = false)
-            }
-
-            try {
-                for ((segment, isWord) in tokens) {
-                    while (typingPaused && !typingStopRequested) {
-                        mainHandler.post {
-                            typingProgressListener?.onTypingProgress(sent, total, isRunning = true, isPaused = true)
-                        }
-                        try {
-                            Thread.sleep(100L)
-                        } catch (_: InterruptedException) {
-                            break
-                        }
-                    }
-                    if (typingStopRequested) break
-
-                    val d = host
-                    if (d == null) {
-                        typingStopRequested = true
-                        break
-                    }
-
-                    val isPureWord = isWord && segment.all { it.isLetter() }
-                    if (enableRealismFlow && isPureWord && rng.nextInt(100) < 25) {
-                        sleepInterruptible((60 + rng.nextInt(120)).toLong())
-                    }
-
-                    val wordLengthFactor = when {
-                        !isPureWord -> 1.0
-                        segment.length <= 3 -> 0.88
-                        segment.length >= 7 -> 1.12
-                        else -> 1.0
-                    }
-
-                    val doWrongWord = enableWordTypos &&
-                        isPureWord &&
-                        segment.length >= 2 &&
-                        rng.nextInt(100) < wordTypoChancePercent
-
-                    if (doWrongWord) {
-                        val wrongWord = makeWrongWord(segment)
-                        for (wCh in wrongWord) {
-                            if (typingStopRequested) break
-                            sendCharNow(d, wCh)
-                            sleepInterruptible(scaledDelay((140 + rng.nextInt(180)).toLong()))
-                        }
-                        if (typingStopRequested) break
-
-                        sleepInterruptible((280 + rng.nextInt(360)).toLong())
-                        eraseChars(d, wrongWord.length)
-                        if (typingStopRequested) break
-                        sleepInterruptible((140 + rng.nextInt(180)).toLong())
-                    }
-
-                    var idxInSegment = 0
-                    while (idxInSegment < segment.length) {
-                        while (typingPaused && !typingStopRequested) {
-                            mainHandler.post {
-                                typingProgressListener?.onTypingProgress(sent, total, isRunning = true, isPaused = true)
-                            }
-                            try {
-                                Thread.sleep(100L)
-                            } catch (_: InterruptedException) {
-                                break
-                            }
-                        }
-                        if (typingStopRequested) break
-
-                        val currentHost = host
-                        if (currentHost == null) {
-                            typingStopRequested = true
-                            break
-                        }
-
-                        val ch = segment[idxInSegment]
-                        val key = AsciiToHid.lookup(ch)
-                        if (key != null) {
-                            var handledDelayedTypo = false
-                            if (enableCharTypos && !doWrongWord && ch.isLetter() && !ch.isUpperCase()) {
-                                val roll = rng.nextInt(100)
-                                val lower = ch.lowercaseChar()
-                                val wrongChar = charTypoMap[lower]
-
-                                if (wrongChar != null && roll < typoChancePercent) {
-                                    val wrongKey = AsciiToHid.lookup(wrongChar)
-                                    if (wrongKey != null) {
-                                        val trailingCount = if (enableRealismFlow && rng.nextInt(100) < 35) {
-                                            minOf(2, segment.length - 1 - idxInSegment)
-                                        } else {
-                                            0
-                                        }
-                                        sendKeyboard(currentHost, extraModifiers or wrongKey.modifier, wrongKey.usage)
-                                        sendKeyboard(currentHost, 0, 0)
-                                        sleepInterruptible(scaledDelay((150 + rng.nextInt(160)).toLong()))
-
-                                        val extrasSent = mutableListOf<Char>()
-                                        for (t in 1..trailingCount) {
-                                            if (typingStopRequested) break
-                                            val extraCh = segment[idxInSegment + t]
-                                            val extraKey = AsciiToHid.lookup(extraCh)
-                                            if (extraKey != null) {
-                                                sendCharNow(currentHost, extraCh)
-                                                extrasSent.add(extraCh)
-                                                sleepInterruptible(scaledDelay((130 + rng.nextInt(140)).toLong()))
-                                            }
-                                        }
-                                        if (typingStopRequested) break
-
-                                        sleepInterruptible((180 + rng.nextInt(260)).toLong())
-                                        eraseChars(currentHost, 1 + extrasSent.size)
-                                        if (typingStopRequested) break
-                                        sleepInterruptible(scaledDelay((90 + rng.nextInt(110)).toLong()))
-
-                                        sendCharNow(currentHost, ch)
-                                        for (extraCh in extrasSent) {
-                                            if (typingStopRequested) break
-                                            sendCharNow(currentHost, extraCh)
-                                            sleepInterruptible(scaledDelay((120 + rng.nextInt(130)).toLong()))
-                                        }
-                                        sent += 1 + extrasSent.size
-                                        idxInSegment += 1 + extrasSent.size
-                                        handledDelayedTypo = true
-                                        updatePace()
-                                    }
-                                } else if (roll < typoChancePercent + 2) {
-                                    sendKeyboard(currentHost, extraModifiers or key.modifier, key.usage)
-                                    sendKeyboard(currentHost, 0, 0)
-                                    sleepInterruptible(scaledDelay((130 + rng.nextInt(140)).toLong()))
-                                    if (typingStopRequested) break
-                                    sendKeyboard(currentHost, 0, HidKeys.BACKSPACE)
-                                    sendKeyboard(currentHost, 0, 0)
-                                    sleepInterruptible(scaledDelay((90 + rng.nextInt(100)).toLong()))
-                                }
-                            }
-                            if (typingStopRequested) break
-
-                            if (!handledDelayedTypo) {
-                                sendCharNow(currentHost, ch)
-                                updatePace()
-                                sent++
-                                idxInSegment++
-                            }
-                        } else {
-                            sent++
-                            idxInSegment++
-                        }
-
-                        val currentSent = sent
-                        mainHandler.post {
-                            typingProgressListener?.onTypingProgress(
-                                currentSent,
-                                total,
-                                isRunning = true,
-                                isPaused = typingPaused
-                            )
-                        }
-
-                        val baseDelay = if (maxDelayMs > minDelayMs) {
-                            minDelayMs + rng.nextInt((maxDelayMs - minDelayMs + 1).toInt())
-                        } else {
-                            minDelayMs
-                        }
-
-                        val wordAdjustedDelay = (baseDelay * wordLengthFactor).toLong()
-                        val effectiveDelay = if (enableHumanPauses) {
-                            scaledDelay(wordAdjustedDelay)
-                        } else {
-                            wordAdjustedDelay.coerceAtLeast(120L)
-                        }
-
-                        val extraPause = if (enableHumanPauses) {
-                            when (ch) {
-                                '\n' -> {
-                                    val baseLine = (320 + rng.nextInt(450)).toLong()
-                                    if (enableRealismFlow && rng.nextInt(100) < 25) {
-                                        baseLine + (800 + rng.nextInt(1500)).toLong()
-                                    } else {
-                                        baseLine
-                                    }
-                                }
-                                '.', '!', '?' -> {
-                                    val basePause = (220 + rng.nextInt(260)).toLong()
-                                    val mediumPause = if (rng.nextInt(100) < 35) {
-                                        basePause + (250 + rng.nextInt(450)).toLong()
-                                    } else {
-                                        basePause
-                                    }
-                                    if (enableRealismFlow && rng.nextInt(100) < 20) {
-                                        mediumPause + (700 + rng.nextInt(1400)).toLong()
-                                    } else {
-                                        mediumPause
-                                    }
-                                }
-                                ',', ';', ':' -> (120 + rng.nextInt(150)).toLong()
-                                ' ' -> (40 + rng.nextInt(90)).toLong()
-                                else -> 0L
-                            }
-                        } else {
-                            0L
-                        }
-
-                        sleepInterruptible(effectiveDelay + extraPause)
-                    }
-                }
-            } catch (_: InterruptedException) {
-                // stopped
-            } finally {
-                val stoppedByUser = typingStopRequested
-                typingActive = false
-                typingPaused = false
-                typingStopRequested = false
-                mainHandler.post {
-                    typingProgressListener?.onTypingProgress(sent, total, isRunning = false, isPaused = false)
-                    typingProgressListener?.onTypingFinished(stoppedByUser)
-                }
-            }
+        val connectedDevice = paired.firstOrNull { hid.stateOf(it) == BluetoothProfile.STATE_CONNECTED }
+        if (connectedDevice != null) {
+            applyBannerStyle(
+                HidController.Status.CONNECTED,
+                "Connected to ${connectedDevice.displayName()}"
+            )
+        } else if (lastStatus == HidController.Status.CONNECTED) {
+            applyBannerStyle(HidController.Status.DISCONNECTED, "Disconnected")
         }
+        refreshPairedDevicesList()
+    }
+
+    override fun onDestroy() {
+        stopAutoLoop()
+        hid.stopTyping()
+        hid.stop()
+        super.onDestroy()
     }
 }
